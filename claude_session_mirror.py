@@ -52,6 +52,7 @@ QUIET_NS = 2 * 10**9
 MAX_SIZE = 4 * 1024 * 1024  # a session file is a few KB
 SETTLE = 15
 LOG_MAX = 1024 * 1024
+TMP_PREFIX = ".claude-session-mirror-"  # every temp file this tool makes starts with this
 KEEP_PER_SESSION = 10  # earlier versions kept per session, compressed
 
 
@@ -268,7 +269,7 @@ def load_ledger(ctx):
 
 def save_ledger(led):
     private_dir(DATA)
-    fd, tmp = tempfile.mkstemp(prefix=".state-", dir=DATA)
+    fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, dir=DATA)
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(led, f, separators=(",", ":"))
@@ -286,15 +287,16 @@ def keep_version(ctx, n, b, digest):
     Keeps the last KEEP_PER_SESSION versions per session. Returns the path."""
     folder = os.path.join(KEPT, n[:-5])
     try:
-        have = sorted(x for x in os.listdir(folder) if re.match(r"^\d{6}-[0-9a-f]{12}\.json\.gz$", x))
+        have = sorted((x for x in os.listdir(folder) if re.match(r"^\d+-[0-9a-f]{12}\.json\.gz$", x)),
+                      key=lambda x: int(x.split("-")[0]))
     except FileNotFoundError:
         have = []
-    seq = int(have[-1][:6]) + 1 if have else 1
-    path = os.path.join(folder, f"{seq % 1000000:06d}-{digest[:12]}.json.gz")
+    seq = int(have[-1].split("-")[0]) + 1 if have else 1
+    path = os.path.join(folder, f"{seq:06d}-{digest[:12]}.json.gz")
     if ctx.dry:
         return path
     for x in have:
-        if x[7:19] == digest[:12]:
+        if x.split("-")[1][:12] == digest[:12]:
             try:
                 with gzip.open(os.path.join(folder, x)) as f:
                     if hashlib.sha256(f.read()).hexdigest() == digest:
@@ -306,7 +308,7 @@ def keep_version(ctx, n, b, digest):
                 pass
     private_dir(KEPT)
     private_dir(folder)
-    fd, tmp = tempfile.mkstemp(prefix=".kept-", dir=folder)
+    fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, dir=folder)
     try:
         with os.fdopen(fd, "wb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as f:
@@ -318,7 +320,8 @@ def keep_version(ctx, n, b, digest):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    for x in sorted(set(have + [os.path.basename(path)]))[:-KEEP_PER_SESSION]:
+    names = sorted(set(have + [os.path.basename(path)]), key=lambda x: int(x.split("-")[0]))
+    for x in names[:-KEEP_PER_SESSION]:
         try:
             os.unlink(os.path.join(folder, x))
         except OSError:
@@ -335,7 +338,7 @@ def write_atomic(dst, b, mt_ns, allowed, expect=None, newer_only=True):
 
     A save by another program in the instant between that last check and the rename is not detected:
     the rename is atomic, but there is no lock the app would honour."""
-    fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=os.path.dirname(dst))
+    fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, dir=os.path.dirname(dst))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(b)
@@ -399,7 +402,7 @@ def sync_idx(d, ctx, allowed, quiet=True):
     if ctx.dry:
         return True
     idx["archived"] = sorted(want)
-    fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=d)
+    fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, dir=d)
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(idx, f, separators=(",", ":"), allow_nan=False)
@@ -505,6 +508,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
             if not ok:
                 if any(r[0] == "invalid" for r in copies.values()):
                     ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
+                    ctx.problems += 1
                 continue
             src, ledger_mode = decide(ctx, n, ok, led)
             if src is None:
@@ -590,16 +594,16 @@ class Locked:
 
 
 def clean_temp(folders):
-    """Remove temp files this tool left behind when it was stopped mid-write (older than a minute):
-    .mirror-* in the given session folders, .state-* in the data folder, .kept-* in replaced/."""
+    """Remove temp files this tool left behind when it was stopped mid-write (older than a minute),
+    in the given session folders (not the one signed in now), the data folder and replaced/."""
     act = active_scope()
-    places = [(d, "mirror") for d in folders if d != act] + [(DATA, "state")]
+    places = [d for d in folders if d != act] + [DATA]
     try:
-        places += [(os.path.join(KEPT, x), "kept") for x in os.listdir(KEPT)]
+        places += [os.path.join(KEPT, x) for x in os.listdir(KEPT)]
     except OSError:
         pass
-    for d, kind in places:
-        pat = re.compile(r"^\." + kind + r"-[a-z0-9_]{8}$")
+    pat = re.compile("^" + re.escape(TMP_PREFIX) + r"[a-z0-9_]{8}$")
+    for d in places:
         try:
             for n in os.listdir(d):
                 p = os.path.join(d, n)
@@ -614,7 +618,6 @@ def clean_temp(folders):
 def loop(interval):
     ctx = Ctx()
     ctx.log(f"loop start, every {interval:g}s")
-    led = load_ledger(ctx)
     last, since, cleaned_on = object(), time.monotonic(), None
     while True:
         started = time.monotonic()
@@ -639,8 +642,7 @@ def loop(interval):
                         clean_temp(writable)
                         cleaned_on = datetime.date.today()
                     try:
-                        if os.path.exists(STATE) or led is None:
-                            led = load_ledger(ctx)  # --merge may have run, or the ledger was moved away
+                        led = load_ledger(ctx)  # read every round: --merge may have run, or it was moved away
                     except LedgerError as e:
                         ctx.log(f"not mirroring: {e}. Move it away to start without history.", once_key=("led", str(e)))
                         led = None
@@ -747,57 +749,68 @@ def differing(folders):
     for d in folders:
         for n in session_names(d):
             r = read_session(os.path.join(d, n), quiet=False)
-            seen.setdefault(n, {})[d] = r[2] if r[0] == "ok" else r[0]
+            seen.setdefault(n, {})[d] = r[2] if r[0] == "ok" else f"{r[0]} in {d}"
     return sorted(n for n, c in seen.items() if len(c) < len(folders) or len(set(c.values())) > 1)
 
 
 def restore(a):
-    """Put a kept version back in every folder, with the app quit."""
+    """Put a kept version back in every folder, with the app quit. It goes through an ordinary merge
+    round as a clean change, so every rule of a round applies (what it replaces is kept, folders that
+    cannot be read stop it, the archive index is updated, the app is checked before every write)."""
     if app_running() and not a.force:
         sys.exit("quit the Claude app first (⌘Q), then run --restore again")
     try:
         with gzip.open(a.restore) as f:
             b = f.read(MAX_SIZE + 1)
-        data = json.loads(b, parse_constant=_no_constant)
-    except (OSError, EOFError, zlib.error, ValueError) as e:
+    except (OSError, EOFError, zlib.error) as e:
         sys.exit(f"nothing done: {a.restore} is not a kept version this tool can read ({e})")
-    sid = data.get("sessionId") if isinstance(data, dict) else None
-    if len(b) > MAX_SIZE or not isinstance(sid, str) or not NAME.match(sid + ".json"):
-        sys.exit(f"nothing done: {a.restore} is not a session file this tool understands")
-    n, digest = sid + ".json", hashlib.sha256(b).hexdigest()
     ctx = Ctx(dry=a.dry_run)
-    with (contextlib.nullcontext() if a.dry_run else Locked()):
-        led = load_ledger(ctx)
-        all_ = scopes()
-        mt = time.time_ns()
-        for d in all_:
-            p = os.path.join(d, n)
-            r = read_session(p, quiet=False) if os.path.lexists(p) else None
-            if r is not None and r[0] != "ok":
-                print(f"skip {short(d)}: the file there is not a session file this tool understands")
-                ctx.problems += 1
-                continue
-            if r is not None and r[2] == digest:
-                continue
-            if a.dry_run:
-                print(f"would restore {n} in {short(d)}")
-                continue
-            if app_running() and not a.force:
-                sys.exit("the Claude app was opened; quit it and run --restore again")
-            if r is not None:
-                keep_version(ctx, n, r[1], r[2])
-            if write_atomic(p, b, mt, lambda: True, r[5] if r is not None else None, newer_only=False):
-                ctx.log(f"restore {n} in {short(d)}")
-                led["seen"][rel(d) + "/" + n] = digest
-            else:
-                print(f"skip {short(d)}: the file changed meanwhile")
-                ctx.problems += 1
-        if not a.dry_run:
-            led["latest"][n] = digest
-            save_ledger(led)
+    reopened = []
+
+    def app_still_quit(d):
+        if a.force or a.dry_run:
+            return True
+        if reopened or app_running():
+            reopened.append(d)
+            return False
+        return True
+
+    with tempfile.TemporaryDirectory(prefix=TMP_PREFIX, dir=private_dir(DATA) or DATA) as stage:
+        try:
+            n = json.loads(b)["sessionId"] + ".json"
+        except (ValueError, KeyError, TypeError):
+            n = ""
+        r = ("invalid",)
+        if NAME.match(n) and len(b) <= MAX_SIZE:
+            with open(os.path.join(stage, n), "wb") as f:
+                f.write(b)
+            r = read_session(os.path.join(stage, n), quiet=False)
+        if r[0] != "ok":
+            sys.exit(f"nothing done: {a.restore} is not a session file this tool understands")
+        with (contextlib.nullcontext() if a.dry_run else Locked()):
+            led = load_ledger(ctx)
+            all_ = scopes()
+            if not all_:
+                sys.exit("nothing done: no account folders found")
+            if not a.dry_run:
+                keep_version(ctx, n, b, r[2])  # make sure the chosen version stays among the kept ones
+            # present it as a change made on top of the latest version, so it wins whatever its time
+            led["seen"][rel(stage) + "/" + n] = led["latest"].get(n, "none")
+            led["latest"].setdefault(n, "none")
+            os.utime(os.path.join(stage, n), ns=(time.time_ns(),) * 2)
+            changes = mirror_round(ctx, all_, all_ + [stage], app_still_quit, quiet=False, led=led)
+            led["seen"].pop(rel(stage) + "/" + n, None)
+            if not a.dry_run:
+                save_ledger(led)
+                differ = [x for x in differing(all_) if x == n]
+                if differ:
+                    print(f"{n} still differs between folders")
+                    ctx.problems += 1
+    if reopened:
+        sys.exit("the Claude app was opened during the restore; quit it and run --restore again")
     if ctx.problems:
-        sys.exit("not every folder could be restored; see the messages above")
-    print("done." + ("" if a.dry_run else " Open the Claude app."))
+        sys.exit(f"{changes} change(s); not every folder could be restored, see the messages above")
+    print(f"{changes} change(s) {'would be done' if a.dry_run else 'done. Open the Claude app.'}")
 
 
 def one_off(a):
@@ -821,7 +834,7 @@ def one_off(a):
             led = load_ledger(ctx)
             found = scopes()
             if act is not None and act not in found and not a.dry_run and app_still_quit(act):
-                if os.path.islink(os.path.dirname(act)) or os.path.lexists(act):
+                if os.path.islink(SESS) or os.path.islink(os.path.dirname(act)) or os.path.lexists(act):
                     sys.exit(f"nothing done: {short(act)} exists but is not a plain folder")
                 private_dir(act)  # the signed-in account has no sidebar folder yet
                 found = scopes()

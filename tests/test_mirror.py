@@ -325,10 +325,11 @@ class RoundFour(Base):
         self.assertEqual(self.get(self.C, "local_1")["title"], "latest")
 
     def test_cleanup_only_removes_its_own_temp_names(self):
-        for name in (".state-user-note", ".mirror-abcd1234", ".mirror-abcd1234.keep"):
+        mine = self.m.TMP_PREFIX + "abcd1234"
+        for name in (".state-user-note", ".mirror-usernote", mine, mine + ".keep"):
             self.raw(self.B, name, "x", mt=OLD)
         self.m.clean_temp([self.B])
-        self.assertEqual(sorted(os.listdir(self.B)), [".mirror-abcd1234.keep", ".state-user-note"])
+        self.assertEqual(sorted(os.listdir(self.B)), sorted([".mirror-usernote", ".state-user-note", mine + ".keep"]))
 
     def test_unknown_archive_value_keeps_index_entry(self):
         self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 1, "archived": ["local_1"]}))
@@ -438,6 +439,33 @@ class RoundFive(Base):
                 self.m.scopes()
         finally:
             os.chmod(parent, 0o700)
+
+    def test_restore_of_an_incomplete_session_does_nothing(self):
+        import gzip
+        self.put(self.A, "local_1", title="good")
+        bad = os.path.join(self.home, "x.json.gz")
+        with gzip.open(bad, "wb") as f:
+            f.write(json.dumps({"sessionId": "local_1"}).encode())  # no cliSessionId
+        env = dict(os.environ, HOME=self.home)
+        r = subprocess.run(["/usr/bin/python3", SCRIPT, "--restore", bad, "--force"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.get(self.A, "local_1")["title"], "good")
+
+    def test_restore_updates_the_archive_index(self):
+        import gzip
+        self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 1, "archived": []}))
+        self.put(self.A, "local_1", title="live")
+        self.put(self.B, "local_1", title="live")
+        old = os.path.join(self.home, "old.json.gz")
+        with gzip.open(old, "wb") as f:
+            f.write(json.dumps({"sessionId": "local_1", "cliSessionId": "c-local_1", "title": "old",
+                                "isArchived": True}).encode())
+        env = dict(os.environ, HOME=self.home)
+        r = subprocess.run(["/usr/bin/python3", SCRIPT, "--restore", old, "--force"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.B, "archived-sessions.idx")) as f:
+            self.assertEqual(json.load(f)["archived"], ["local_1"])
+        self.assertIn("live", self.conflicts())  # what the restore replaced is kept
 
     def test_cleanup_leaves_other_kinds_in_session_folders(self):
         for name in (".state-abcdefgh", ".conflict-abc12345"):

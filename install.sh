@@ -45,7 +45,7 @@ rollback() {
   while [ $i -lt 20 ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; do
     sleep 0.5; i=$((i + 1))
   done
-  if [ -f "$PROG.old" ]; then mv "$PROG.old" "$PROG"; fi
+  if [ -f "$PROG.old" ]; then mv "$PROG.old" "$PROG"; else rm -f "$PROG"; fi
   if [ -n "$OLD" ]; then
     mv "$OLD" "$PLIST" && launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "The previous job was restored."
   else
