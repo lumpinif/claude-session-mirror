@@ -10,8 +10,8 @@ The Claude desktop app keeps a separate Code sidebar for each account. Sign in w
 
 ## What it does
 
-- Sessions of the account you are signed in to are copied to your other accounts, so they are in the sidebar there too and you can continue them.
-- New sessions, renames and other changes follow within seconds.
+- Every session from any of your accounts shows up in the others, and you can continue it there.
+- New sessions, renames and other changes reach your other accounts within seconds. The account you are signed in to picks up the others' changes the next time you switch to it.
 - Archive a session in one account, and it is archived in the others.
 - A third account works the same way: sign in to it once, then run `--merge` (below).
 
@@ -34,12 +34,12 @@ The conversation itself is in `~/.claude/projects/`, which all accounts on the M
 
 The script copies those files between the account folders:
 
-1. **Source.** The account that is signed in now is the source. The script takes two fields from the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`) and uses nothing else from that file.
-2. **Copy.** Every 5 seconds it copies the source's session files to the other accounts' folders, where the target is missing or older. The app does not use those folders while their accounts are signed out.
-3. **Never overwrite newer.** A newer target is never replaced. If two copies have the same time but different content, the script logs a conflict and leaves both alone.
+1. **Newest copy wins.** Every 5 seconds the script looks at each session in every account folder and takes the copy with the latest modification time.
+2. **Never write where the app is working.** It writes only to the folders of accounts that are signed out. The folder of the signed-in account is never written while the mirror runs, so the script and the app do not write the same folder. Which account is signed in comes from two fields of the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`); nothing else from that file is used.
+3. **Never overwrite newer.** A newer file is never replaced. If two copies have the same time but different content, the script logs a conflict and leaves both alone. A file it does not recognise as a session is never overwritten.
 4. **Only finished, valid files.** A file is copied only when it is valid session JSON, has not changed for 2 seconds, and did not change while it was read. The bytes written are the bytes that were checked. Writes are atomic (temp file, then rename).
-5. **Account switches.** After the signed-in account changes, the script waits 15 seconds before copying, and a round stops as soon as it sees the account change.
-6. **Archive.** The archived flag is in the session file, so archiving follows. The script also keeps each target's `archived-sessions.idx` in line with its files.
+5. **Account switches.** After the signed-in account changes, the script waits 15 seconds, and it checks the signed-in account again right before every write.
+6. **Archive.** The archived flag is in the session file, so archiving follows. The script also keeps each written folder's `archived-sessions.idx` in line with its files.
 
 It writes only `local_*.json` and `archived-sessions.idx`. Other files in those folders (scheduled tasks, plugin state, backlog) are not touched.
 
@@ -50,7 +50,7 @@ It writes only `local_*.json` and `archived-sessions.idx`. Other files in those 
 **1. Back up first.** Quit the Claude app, then:
 
 ```sh
-cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-code-sessions-backup
+cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-code-sessions-backup-$(date +%Y%m%d-%H%M%S)
 ```
 
 **2. Get the script.**
@@ -61,7 +61,7 @@ cd ~/claude-session-mirror
 /usr/bin/python3 claude_session_mirror.py --status
 ```
 
-**3. Bring your other accounts' sessions into the signed-in one.** With the app still quit:
+**3. Bring every account up to date once.** With the app still quit (this is the only time the signed-in account's folder is written):
 
 ```sh
 /usr/bin/python3 claude_session_mirror.py --merge --dry-run
@@ -100,6 +100,9 @@ Session files stay as they are. To go back fully, quit the app and restore the b
 - **Internal format.** This relies on how the app stores its sidebar today. It is not a public API and can change with any update. The script skips files that do not look like session files, but it cannot know what a future app version expects. Check `--status` and the sidebar after app updates.
 - **Model per session.** On our Mac, a session sometimes came back with a different model in another account, because accounts can have different models available. Check the model picker before you continue.
 - **Connectors.** On our Mac, the app relinked a session's connectors to the account that opened it. Connectors you have not authorized in that account are not available there.
+- **Every account folder gets every session.** That includes other organizations of the same account. The whole session file is copied, title and folder path included.
+- **Edits in the last seconds before a switch.** The account you switch to shows the other account's latest edits only after the next switch. If you change the same session in both accounts in between, the later change wins.
+- **Clock.** "Newest" means the latest file modification time. If your Mac's clock jumps, the wrong copy can win.
 - **Your data goes where you continue.** Continuing a session in another account sends its conversation to that account's organization. Keep that in mind with work and personal accounts.
 - **Your terms still apply.** This only copies your own local files. How you use your accounts is governed by Anthropic's terms.
 
@@ -118,7 +121,7 @@ Every test runs in a temporary fake home folder. Nothing touches your real data.
 | `claude_session_mirror.py` | The mirror. `--status`, `--merge`, `--dry-run`, `--loop N` |
 | `install.sh` / `uninstall.sh` | Add or remove the login item (`~/Library/LaunchAgents/local.claude-session-mirror.plist`) |
 | `tests/` | Tests, run against fake folders |
-| `~/Library/Application Support/claude-session-mirror/` | Log. Created on first real run |
+| `~/Library/Application Support/claude-session-mirror/` | Log (`mirror.log`, readable only by you). Created on first real run |
 
 ## License
 

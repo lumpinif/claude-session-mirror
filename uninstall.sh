@@ -9,5 +9,8 @@ if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
     exit 1
   fi
 fi
-rm -f "$PLIST"
+if ! rm -f "$PLIST" || [ -e "$PLIST" ]; then
+  echo "Stopped, but could not remove $PLIST"
+  exit 1
+fi
 echo "Removed. The log stays in: $HOME/Library/Application Support/claude-session-mirror"
