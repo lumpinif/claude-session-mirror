@@ -35,11 +35,12 @@ The conversation itself is in `~/.claude/projects/`, which all accounts on the M
 The script copies those files between the account folders:
 
 1. **Newest copy wins.** Every 5 seconds the script looks at each session in every account folder and takes the copy with the latest modification time.
-2. **Never write where the app is working.** It writes only to the folders of accounts that are signed out. The folder of the signed-in account is never written while the mirror runs, so the script and the app do not write the same folder. Which account is signed in comes from two fields of the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`); nothing else from that file is used.
+2. **Never write where the app is working.** It writes only to the folders of accounts that are signed out. The folder of the signed-in account is never written while the mirror runs, so the script and the app do not write the same folder. Right before each write it checks again that the account is still signed out and the file is still the one it looked at. A save that lands in the same instant as an account switch is the one case it cannot rule out: there is no lock the app would honour. Which account is signed in comes from two fields of the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`); nothing else from that file is used.
 3. **Never overwrite newer.** A newer file is never replaced. If two copies have the same time but different content, the script logs a conflict and leaves both alone. A file it does not recognise as a session is never overwritten.
 4. **Only finished, valid files.** A file is copied only when it is valid session JSON, has not changed for 2 seconds, and did not change while it was read. The bytes written are the bytes that were checked. Writes are atomic (temp file, then rename).
 5. **Account switches.** After the signed-in account changes, the script waits 15 seconds, and it checks the signed-in account again right before every write.
-6. **Archive.** The archived flag is in the session file, so archiving follows. The script also keeps each written folder's `archived-sessions.idx` in line with its files.
+6. **Archive.** The archived flag is in the session file, so archiving follows. The script also updates each written folder's `archived-sessions.idx` for the sessions it can read, and only if the index did not change while it worked. Entries it cannot check are left as they are.
+7. **One bad file does not stop the rest.** Files that are not regular files, links, unreadable files and files that are not sessions are skipped and logged once.
 
 It writes only `local_*.json` and `archived-sessions.idx`. Other files in those folders (scheduled tasks, plugin state, backlog) are not touched.
 
@@ -103,6 +104,7 @@ Session files stay as they are. To go back fully, quit the app and restore the b
 - **Every account folder gets every session.** That includes other organizations of the same account. The whole session file is copied, title and folder path included.
 - **Edits in the last seconds before a switch.** The account you switch to shows the other account's latest edits only after the next switch. If you change the same session in both accounts in between, the later change wins.
 - **Clock.** "Newest" means the latest file modification time. If your Mac's clock jumps, the wrong copy can win.
+- **Earlier thinking stays with its organization.** When you continue a session in another account, the app shows a notice that Claude can't use the thinking written under the other organization. The conversation itself is all there; only the model's hidden reasoning from earlier turns is left out, and it is back when you continue in the original account. The first replies may be slower and use more tokens.
 - **Your data goes where you continue.** Continuing a session in another account sends its conversation to that account's organization. Keep that in mind with work and personal accounts.
 - **Your terms still apply.** This only copies your own local files. How you use your accounts is governed by Anthropic's terms.
 

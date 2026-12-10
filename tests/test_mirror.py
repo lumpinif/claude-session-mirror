@@ -153,6 +153,59 @@ class Copying(Base):
         self.assertFalse(r[3])
 
 
+class Robustness(Base):
+    def test_fifo_and_symlink_are_skipped_without_blocking(self):
+        os.mkfifo(os.path.join(self.A, "local_fifo.json"))
+        outside = os.path.join(self.home, "outside.json")
+        with open(outside, "w") as f:
+            json.dump({"sessionId": "local_link", "cliSessionId": "x"}, f)
+        os.symlink(outside, os.path.join(self.A, "local_link.json"))
+        self.put(self.A, "local_good")
+        self.round()
+        self.assertEqual(sorted(os.listdir(self.B)), ["local_good.json"])
+
+    def test_deeply_nested_json_does_not_stop_the_round(self):
+        self.raw(self.A, "local_deep.json", "[" * 100000 + "]" * 100000)
+        self.put(self.A, "local_good")
+        self.round()
+        self.assertIsNotNone(self.get(self.B, "local_good"))
+
+    def test_future_timestamp_does_not_freeze_the_session(self):
+        self.put(self.B, "local_1", mt=time.time_ns() + 86400 * 10**9, title="future")
+        self.round()
+        self.assertEqual(self.get(self.C, "local_1")["title"], "future")
+
+    def test_in_place_change_with_restored_time_is_seen(self):
+        p = self.put(self.A, "local_1", title="old")
+        self.round()
+        with open(p, "w") as f:
+            json.dump({"sessionId": "local_1", "cliSessionId": "c-local_1", "title": "new"}, f)
+        os.utime(p, ns=(OLD, OLD))
+        os.remove(os.path.join(self.B, "local_1.json"))
+        os.remove(os.path.join(self.C, "local_1.json"))
+        self.round()
+        self.assertEqual(self.get(self.B, "local_1")["title"], "new")
+
+    def test_unwritable_target_does_not_block_others(self):
+        self.put(self.A, "local_1")
+        os.chmod(self.B, 0o500)
+        try:
+            self.round()
+        finally:
+            os.chmod(self.B, 0o700)
+        self.assertIsNotNone(self.get(self.C, "local_1"))
+
+    def test_target_replaced_after_check_is_not_overwritten(self):
+        tp = os.path.join(self.B, "local_1.json")
+        self.put(self.B, "local_1", mt=OLD, title="old")
+        expect = self.m._key(os.lstat(tp))
+        self.raw(self.B, "local_1.json", "something else", mt=OLD)  # replaced meanwhile, same old time
+        ok = self.m.write_atomic(tp, b"{}", OLD + 10**9, lambda: True, expect)
+        self.assertFalse(ok)
+        with open(tp) as f:
+            self.assertEqual(f.read(), "something else")
+
+
 class Switching(Base):
     def test_last_edit_before_switch_reaches_the_new_account_later(self):
         # A saves, then the user switches to B before the edit settles.
@@ -189,7 +242,8 @@ class Switching(Base):
 
     def test_write_refused_if_target_became_newer(self):
         self.put(self.B, "local_1", mt=OLD + 10**9, title="app save")
-        ok = self.m.write_atomic(os.path.join(self.B, "local_1.json"), b"{}", OLD, lambda: True)
+        tp = os.path.join(self.B, "local_1.json")
+        ok = self.m.write_atomic(tp, b"{}", OLD, lambda: True, self.m._key(os.lstat(tp)))
         self.assertFalse(ok)
         self.assertEqual(self.get(self.B, "local_1")["title"], "app save")
         self.assertEqual([n for n in os.listdir(self.B) if n.startswith(".mirror-")], [])
@@ -215,7 +269,70 @@ class Archive(Base):
         self.put(self.A, "local_1", isArchived=True)
         self.round()
         self.assertTrue(self.get(self.B, "local_1")["isArchived"])
-        self.assertEqual(self.read_idx(self.B), {"v": 1, "archived": ["local_1"], "keep": "me"})
+        # entries whose file is not there are kept: the tool only changes what it can read
+        self.assertEqual(self.read_idx(self.B), {"v": 1, "archived": ["local_1", "local_stale"], "keep": "me"})
+
+    def test_unarchive_removes_entry(self):
+        self.idx(self.B, ["local_1"])
+        self.put(self.B, "local_1", mt=OLD, isArchived=True)
+        self.put(self.A, "local_1", mt=OLD + 10**9, isArchived=False)
+        self.round()
+        self.assertEqual(self.read_idx(self.B)["archived"], [])
+
+    def test_unlistable_folder_keeps_its_index(self):
+        self.idx(self.B, ["local_1"])
+        self.put(self.B, "local_1", isArchived=True)
+        os.chmod(self.B, 0o300)  # writable, not listable
+        try:
+            self.round()
+        finally:
+            os.chmod(self.B, 0o700)
+        self.assertEqual(self.read_idx(self.B)["archived"], ["local_1"])
+
+    def test_unreadable_session_keeps_its_entry(self):
+        self.idx(self.B, ["local_1"])
+        p = self.put(self.B, "local_1", isArchived=True)
+        os.chmod(p, 0)
+        try:
+            self.round()
+        finally:
+            os.chmod(p, 0o600)
+        self.assertEqual(self.read_idx(self.B)["archived"], ["local_1"])
+
+    def test_index_changed_meanwhile_is_not_replaced(self):
+        self.idx(self.B, [])
+        self.put(self.B, "local_1", isArchived=True)
+        real_replace = self.m.os.replace
+
+        def app_saves_first(src, dst):
+            if dst.endswith("archived-sessions.idx"):
+                raise AssertionError("should not be reached")
+            return real_replace(src, dst)
+
+        real_lstat = self.m.os.lstat
+        n = {"i": 0}
+
+        def lstat(path, *a, **k):
+            if str(path).endswith("archived-sessions.idx"):
+                n["i"] += 1
+                if n["i"] == 2:  # second look, right before replacing: the app saved meanwhile
+                    self.idx(self.B, ["local_app"], revision=2)
+                    later = OLD + 5 * 10**9
+                    os.utime(os.path.join(self.B, "archived-sessions.idx"), ns=(later, later))
+            return real_lstat(path, *a, **k)
+
+        self.m.os.lstat, self.m.os.replace = lstat, app_saves_first
+        try:
+            self.m.sync_idx(self.B, self.m.Ctx(to_file=False), lambda: True)
+        finally:
+            self.m.os.lstat, self.m.os.replace = real_lstat, real_replace
+        self.assertEqual(self.read_idx(self.B), {"v": 1, "archived": ["local_app"], "revision": 2})
+
+    def test_dry_run_reports_index_changes(self):
+        self.idx(self.B, [])
+        self.put(self.B, "local_1", isArchived=True)
+        self.assertTrue(self.m.sync_idx(self.B, self.m.Ctx(dry=True, to_file=False), lambda: True))
+        self.assertEqual(self.read_idx(self.B)["archived"], [])
 
     def test_signed_in_index_is_never_written(self):
         self.idx(self.A, ["local_stale"])
@@ -285,6 +402,11 @@ class Cli(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(os.listdir(self.B), [])
         self.assertFalse(os.path.exists(os.path.join(self.home, "Library", "Application Support", "claude-session-mirror")))
+
+    def test_status_does_not_offer_fresh_files(self):
+        self.put(self.A, "local_1", mt=time.time_ns())
+        r = self.run_cli("--status")
+        self.assertIn("nothing", r.stdout)
 
     def test_log_is_private(self):
         self.put(self.A, "local_1")

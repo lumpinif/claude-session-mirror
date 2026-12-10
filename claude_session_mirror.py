@@ -29,7 +29,7 @@ Rules of a mirror round:
 
 --merge (with the app quit) writes every folder, the signed-in one included, once.
 """
-import argparse, datetime, hashlib, json, os, re, subprocess, sys, tempfile, time
+import argparse, datetime, hashlib, json, os, re, stat, subprocess, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 APP = os.path.join(HOME, "Library", "Application Support", "Claude")
@@ -40,6 +40,7 @@ LOG = os.path.join(DATA, "mirror.log")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 NAME = re.compile(r"^local_[A-Za-z0-9_-]+\.json$")
 QUIET_NS = 2 * 10**9
+MAX_SIZE = 4 * 1024 * 1024  # a session file is a few KB
 SETTLE = 15
 
 
@@ -58,6 +59,7 @@ class Ctx:
         if self.to_file and not self.dry:
             os.makedirs(DATA, mode=0o700, exist_ok=True)
             fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "a") as f:
                 f.write(line + "\n")
 
@@ -101,73 +103,101 @@ def app_running():
         out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, check=True).stdout
     except Exception:
         return True  # cannot tell: assume it is running
-    return any(re.search(r"/Claude[^/]*\.app/Contents/MacOS/", l) for l in out.splitlines())
+    return any(l.strip().endswith(".app/Contents/MacOS/Claude") for l in out.splitlines())
 
 
 def short(p):
     return "/".join(x[:8] for x in os.path.relpath(p, SESS).split(os.sep))
 
 
+class ScanError(Exception):
+    pass
+
+
 def session_names(d):
+    """Names of local_*.json entries in d. Raises ScanError if d cannot be listed."""
     try:
         return sorted(n for n in os.listdir(d) if NAME.match(n))
-    except OSError:
-        return []
+    except OSError as e:
+        raise ScanError(f"cannot list {short(d)}: {e.strerror}")
 
 
 # ---------------------------------------------------------------- reading session files
 
-_cache = {}  # path -> ((mtime_ns, size, inode), result)
+_cache = {}  # path -> (stat key, result)
+
+
+def _key(st):
+    # ctime changes on every write and cannot be set back, so an in-place change is always seen
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
 
 
 def read_session(path, quiet=True):
-    """("ok", bytes, sha256, archived, mtime_ns) for a settled valid session file,
-    otherwise ("changing",), ("invalid",) or ("gone",)."""
+    """Read one session file.
+
+    ("ok", bytes, sha256, archived, mtime_ns)  a settled, valid session file
+    ("changing",)  modified less than 2 s ago (only with quiet=True), or changed while read
+    ("invalid",)   not a regular file, or not a session file this tool understands
+    ("gone",)      missing
+    ("error",)     exists but cannot be read (permissions, I/O)"""
     try:
-        st1 = os.stat(path)
-    except OSError:
+        st1 = os.lstat(path)
+    except FileNotFoundError:
         return ("gone",)
-    key = (st1.st_mtime_ns, st1.st_size, st1.st_ino)
-    hit = _cache.get(path)
-    if hit and hit[0] == key:
-        return hit[1]
-    if quiet and time.time_ns() - st1.st_mtime_ns < QUIET_NS:
-        return ("changing",)
-    try:
-        with open(path, "rb") as f:
-            b = f.read()
-            st2 = os.fstat(f.fileno())
-    except IsADirectoryError:
-        _cache[path] = (key, ("invalid",))
+    except OSError:
+        return ("error",)
+    if not stat.S_ISREG(st1.st_mode):
         return ("invalid",)
-    except OSError:
+    age = time.time_ns() - st1.st_mtime_ns
+    if quiet and 0 <= age < QUIET_NS:
+        return ("changing",)
+    hit = _cache.get(path)
+    if hit and hit[0] == _key(st1):
+        return hit[1]
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            st2 = os.fstat(f.fileno())
+            if not stat.S_ISREG(st2.st_mode) or st2.st_size > MAX_SIZE:
+                return ("invalid",)
+            b = f.read(MAX_SIZE + 1)
+            st3 = os.fstat(f.fileno())
+        st4 = os.lstat(path)
+    except FileNotFoundError:
         return ("gone",)
-    if (st2.st_mtime_ns, st2.st_size, st2.st_ino) != key or len(b) != st2.st_size:
+    except OSError:
+        return ("error",)
+    if not (_key(st1) == _key(st2) == _key(st3) == _key(st4)) or len(b) != st3.st_size:
         return ("changing",)
     r = ("invalid",)
     try:
         data = json.loads(b)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     sid = os.path.basename(path)[:-5]
     if (isinstance(data, dict) and data.get("sessionId") == sid
             and isinstance(data.get("cliSessionId"), str) and data["cliSessionId"]):
-        r = ("ok", b, hashlib.sha256(b).hexdigest(), data.get("isArchived") is True, st2.st_mtime_ns)
-    _cache[path] = (key, r)
+        r = ("ok", b, hashlib.sha256(b).hexdigest(), data.get("isArchived") is True, st3.st_mtime_ns)
+    _cache[path] = (_key(st3), r)
     return r
 
 
 def mtime_ns(path):
     try:
-        return os.stat(path).st_mtime_ns
+        return os.lstat(path).st_mtime_ns
     except OSError:
         return None
 
 
 # ---------------------------------------------------------------- writing
 
-def write_atomic(dst, b, mt_ns, allowed):
-    """Write bytes to dst unless dst became newer meanwhile or writing is no longer allowed."""
+def write_atomic(dst, b, mt_ns, allowed, expect=None):
+    """Write bytes to dst unless, at the last moment, dst is newer than mt_ns, dst is no longer the
+    file that was checked (expect = its stat key, or None for "no file"), or writing is no longer
+    allowed. Returns True if written.
+
+    A save by another program in the instant between that last check and the rename is not detected;
+    the rename is atomic, but there is no lock the app would honour."""
     fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=os.path.dirname(dst))
     try:
         with os.fdopen(fd, "wb") as f:
@@ -176,8 +206,14 @@ def write_atomic(dst, b, mt_ns, allowed):
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.utime(tmp, ns=(mt_ns, mt_ns))
-        cur = mtime_ns(dst)
-        if (cur is not None and cur >= mt_ns) or not allowed():
+        try:
+            st = os.lstat(dst)
+            now = _key(st)
+        except FileNotFoundError:
+            st, now = None, None
+        if st is not None and st.st_mtime_ns >= mt_ns:
+            return False
+        if now != expect or not allowed():
             return False
         os.replace(tmp, dst)
         return True
@@ -187,17 +223,21 @@ def write_atomic(dst, b, mt_ns, allowed):
 
 
 def sync_idx(d, ctx, allowed, quiet=True):
-    """Keep d/archived-sessions.idx in line with the session files in d.
+    """Bring d/archived-sessions.idx in line with the session files in d. Returns True if it changed
+    (in a dry run: would change).
 
+    Only sessions whose file was read cleanly are added or removed; every other entry stays as it is.
     A missing idx is left missing (the app creates it). An idx of unknown shape is left alone.
-    Entries for files that exist but are not readable sessions are kept."""
+    The idx is replaced only if it did not change since it was read."""
     idx_path = os.path.join(d, "archived-sessions.idx")
     try:
-        with open(idx_path) as f:
-            idx = json.load(f)
+        st0 = os.lstat(idx_path)
+        with open(idx_path, "rb") as f:
+            raw = f.read()
+        idx = json.loads(raw)
     except FileNotFoundError:
         return False
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         ctx.log(f"{short(d)}: archived-sessions.idx unreadable; left alone", once_key=("idx", d))
         return False
     if (not isinstance(idx, dict) or not isinstance(idx.get("archived"), list)
@@ -205,21 +245,18 @@ def sync_idx(d, ctx, allowed, quiet=True):
         ctx.log(f"{short(d)}: archived-sessions.idx has an unknown shape; left alone", once_key=("idx", d))
         return False
     have = set(idx["archived"])
-    want = set()
+    want = set(have)
     for n in session_names(d):
         sid = n[:-5]
         r = read_session(os.path.join(d, n), quiet=quiet)
-        if r[0] == "ok":
-            if r[3]:
-                want.add(sid)
-        elif r[0] == "changing":
+        if r[0] == "changing":
             return False  # try again next round
-        elif r[0] == "invalid" and sid in have:
-            want.add(sid)
+        if r[0] == "ok":
+            (want.add if r[3] else want.discard)(sid)
     if have == want:
         return False
     ctx.log(f"{short(d)}: archive index {len(have)} -> {len(want)}")
-    if ctx.dry or not allowed():
+    if ctx.dry:
         return True
     idx["archived"] = sorted(want)
     fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=d)
@@ -227,7 +264,11 @@ def sync_idx(d, ctx, allowed, quiet=True):
         with os.fdopen(fd, "w") as f:
             json.dump(idx, f, separators=(",", ":"))
         os.chmod(tmp, 0o600)
-        if allowed():
+        try:
+            unchanged = _key(os.lstat(idx_path)) == _key(st0)
+        except OSError:
+            unchanged = False
+        if unchanged and allowed():
             os.replace(tmp, idx_path)
     finally:
         if os.path.exists(tmp):
@@ -241,50 +282,83 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
     """Bring every folder in `writable` up to the newest valid copy of each session found in `readable`.
 
     Returns the number of session files written (in a dry run: that would be written)."""
-    names = sorted({n for d in readable for n in session_names(d)})
+    listed = {}
+    for d in readable:
+        try:
+            listed[d] = set(session_names(d))
+        except ScanError as e:
+            ctx.log(f"skip folder: {e}", once_key=("scan", d))
+    readable = [d for d in readable if d in listed]
+    writable = [d for d in writable if d in listed]
+    names = sorted(set().union(*listed.values())) if listed else []
     written = 0
+    seen = set()
     for n in names:
-        copies, waiting = {}, False
-        for d in readable:
-            p = os.path.join(d, n)
-            if os.path.lexists(p):
+        try:
+            copies, waiting = {}, False
+            for d in readable:
+                if n not in listed[d]:
+                    continue
+                p = os.path.join(d, n)
+                seen.add(p)
                 copies[d] = read_session(p, quiet=quiet)
-                if copies[d][0] == "changing":
+                if copies[d][0] == "error":
+                    ctx.log(f"cannot read {n} in {short(d)}; that session waits", once_key=("rerr", d, n))
+                if copies[d][0] in ("changing", "error"):
                     waiting = True
-        if waiting:
-            continue  # wait until every copy has settled
-        ok = {d: r for d, r in copies.items() if r[0] == "ok"}
-        if not ok:
-            if copies:
-                ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
-            continue
-        src = max(ok, key=lambda d: ok[d][4])
-        _, b, digest, _, mt = ok[src]
-        rivals = [d for d, r in ok.items() if r[4] == mt and r[2] != digest]
-        if rivals:
-            ctx.log(f"conflict {n}: {short(src)} and {short(rivals[0])} differ with the same time; left alone",
-                    once_key=("conflict", n, mt))
-            continue
-        for t in writable:
-            if t == src:
+            if waiting:
+                continue  # wait until every copy has settled and can be read
+            ok = {d: r for d, r in copies.items() if r[0] == "ok"}
+            if not ok:
+                if any(r[0] == "invalid" for r in copies.values()):
+                    ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
                 continue
-            r = copies.get(t)
-            if r is not None and r[0] != "ok":
-                ctx.log(f"skip {n} in {short(t)}: existing file is not a session file this tool understands",
-                        once_key=("badtarget", t, n))
+            src = max(ok, key=lambda d: ok[d][4])
+            _, b, digest, _, mt = ok[src]
+            rivals = [d for d, r in ok.items() if r[4] == mt and r[2] != digest]
+            if rivals:
+                ctx.log(f"conflict {n}: {short(src)} and {short(rivals[0])} differ with the same time; left alone",
+                        once_key=("conflict", n, mt))
                 continue
-            cur = r[4] if r else mtime_ns(os.path.join(t, n))
-            if cur is not None and cur >= mt:
-                continue
-            if not allowed(t):
-                continue
-            if ctx.dry or write_atomic(os.path.join(t, n), b, mt, lambda: allowed(t)):
-                ctx.log(f"{'update' if cur is not None else 'add'} {n} {short(src)} -> {short(t)}")
-                written += 1
-    if not ctx.dry:
-        for t in writable:
-            if allowed(t):
+            if mt > time.time_ns() + QUIET_NS:
+                ctx.log(f"note {n}: newest copy is dated in the future", once_key=("future", n, mt))
+            for t in writable:
+                if t == src:
+                    continue
+                r = copies.get(t)
+                if r is not None and r[0] != "ok":
+                    ctx.log(f"skip {n} in {short(t)}: existing file is not a session file this tool understands",
+                            once_key=("badtarget", t, n))
+                    continue
+                if r is not None and r[4] >= mt:
+                    continue
+                if not allowed(t):
+                    continue
+                tp = os.path.join(t, n)
+                try:
+                    expect = _key(os.lstat(tp)) if r is not None else None
+                except FileNotFoundError:
+                    expect = None
+                try:
+                    done = ctx.dry or write_atomic(tp, b, mt, lambda: allowed(t), expect)
+                except OSError as e:
+                    ctx.log(f"cannot write {n} to {short(t)}: {e.strerror}", once_key=("werr", t, n))
+                    continue
+                if done:
+                    ctx.log(f"{'update' if r is not None else 'add'} {n} {short(src)} -> {short(t)}")
+                    written += 1
+        except Exception as e:  # one bad session must not stop the others
+            ctx.log(f"error on {n}: {e!r}", once_key=("nerr", n, repr(e)))
+    for p in [p for p in _cache if p not in seen]:
+        del _cache[p]
+    for t in writable:
+        if allowed(t):
+            try:
                 sync_idx(t, ctx, lambda: allowed(t), quiet=quiet)
+            except ScanError as e:
+                ctx.log(f"skip index: {e}", once_key=("scan", t))
+            except Exception as e:
+                ctx.log(f"error on index in {short(t)}: {e!r}", once_key=("ierr", t, repr(e)))
     return written
 
 
@@ -328,6 +402,8 @@ def status():
             if r[0] == "ok" and r[3]:
                 arch += 1
         print(f"  {short(d):20} {len(names):5} sessions, {arch} archived{'  <- signed in' if d == act else ''}")
+    if len(all_) < 2:
+        print("only one account folder found: sign in to your other account once so the app creates its folder")
     if known:
         print("a mirror round now would write:")
         if not mirror_round(Ctx(dry=True, to_file=False), [d for d in all_ if d != act], all_):
@@ -358,14 +434,16 @@ def main():
     if a.merge:
         if app_running() and not a.force:
             sys.exit("quit the Claude app first (⌘Q), then run --merge again")
-        last = [0.0, True]
+        state = {"t": 0.0, "quit": True}
 
-        def app_still_quit(d):  # look again at most once a second
-            if not a.force and time.monotonic() - last[0] > 1:
-                last[:] = [time.monotonic(), not app_running()]
-            return a.force or last[1]
+        def app_still_quit(d):  # look again at most twice a second
+            if not a.force and time.monotonic() - state["t"] > 0.5:
+                state.update(t=time.monotonic(), quit=state["quit"] and not app_running())
+            return a.force or state["quit"]
 
         n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False)
+        if not app_still_quit(None) or not (a.force or not app_running()):
+            sys.exit(f"the Claude app was opened during the merge; {n} file(s) written. Quit it and run --merge again.")
         print(f"{n} file(s) {'would be ' if a.dry_run else ''}written." + ("" if a.dry_run else " Open the Claude app."))
         return
     act = active_scope()

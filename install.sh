@@ -11,7 +11,8 @@ echo "Checking that the mirror can read your Claude data..."
 /usr/bin/python3 "$DIR/claude_session_mirror.py" --status || { echo "Not installed: the check above failed."; exit 1; }
 
 mkdir -p "$HOME/Library/LaunchAgents" "$DATA"
-/usr/bin/python3 - "$PLIST" "$LABEL" "$DIR/claude_session_mirror.py" "$DATA/errors.log" <<'PY'
+NEW="$PLIST.new"
+/usr/bin/python3 - "$NEW" "$LABEL" "$DIR/claude_session_mirror.py" "$DATA/errors.log" <<'PY'
 import plistlib, sys
 plist, label, script, err = sys.argv[1:]
 with open(plist, "wb") as f:
@@ -26,10 +27,27 @@ with open(plist, "wb") as f:
         "StandardErrorPath": err,
     }, f)
 PY
-plutil -lint "$PLIST" >/dev/null
+plutil -lint "$NEW" >/dev/null || { rm -f "$NEW"; echo "Not installed: the generated plist is invalid."; exit 1; }
+
+# Swap in the new job; if it does not load, put the old one back.
+OLD=""
+if [ -f "$PLIST" ]; then OLD="$PLIST.old"; cp -p "$PLIST" "$OLD"; fi
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-sleep 1
+mv "$NEW" "$PLIST"
+if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+  echo "Could not load the new job."
+  if [ -n "$OLD" ]; then
+    mv "$OLD" "$PLIST" && launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "The previous job was restored."
+  else
+    rm -f "$PLIST"
+  fi
+  exit 1
+fi
+if [ -n "$OLD" ]; then rm -f "$OLD"; fi
+i=0
+while [ $i -lt 30 ] && ! launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q "state = running"; do
+  sleep 1; i=$((i + 1))
+done
 if launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q "state = running"; then
   echo "Installed and running. Log: $DATA/mirror.log"
 else
