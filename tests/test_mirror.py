@@ -273,6 +273,92 @@ class Ledger(Base):
         self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
 
 
+class RoundFour(Base):
+    def test_save_after_the_scan_is_not_overwritten(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="source")
+        act = self.m.active_scope()
+        all_ = self.m.scopes()
+        hit = {"done": False}
+
+        def allowed(d):
+            if d == self.B and not hit["done"]:
+                hit["done"] = True  # the app saves B right after the scan
+                self.put(self.B, "local_1", mt=OLD + 2 * 10**9, title="B saved meanwhile")
+            return d != act
+
+        self.m.mirror_round(self.m.Ctx(to_file=False), [self.B, self.C], all_, allowed, led=self.led)
+        self.assertEqual(self.get(self.B, "local_1")["title"], "B saved meanwhile")
+
+    def test_first_merge_keeps_every_divergent_copy(self):
+        self.put(self.A, "local_1", mt=OLD + 3 * 10**9, title="from A")
+        self.put(self.B, "local_1", mt=OLD + 2 * 10**9, title="from B")
+        self.put(self.C, "local_1", mt=OLD + 1 * 10**9, title="from C")
+        env = dict(os.environ, HOME=self.home)
+        r = subprocess.run(["/usr/bin/python3", SCRIPT, "--merge", "--force"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.get(self.C, "local_1")["title"], "from A")
+        self.assertEqual(self.conflicts(), ["from B", "from C"])
+
+    def test_unlistable_folder_stops_the_round(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.signin(self.B)
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="latest")
+        os.chmod(self.A, 0o300)
+        try:
+            self.assertEqual(self.round(), 0)
+        finally:
+            os.chmod(self.A, 0o700)
+        self.round()
+        self.assertEqual(self.get(self.A, "local_1")["title"], "latest")
+        self.assertEqual(self.get(self.C, "local_1")["title"], "latest")
+
+    def test_cleanup_only_removes_its_own_temp_names(self):
+        for name in (".state-user-note", ".mirror-abcd1234", ".mirror-abcd1234.keep"):
+            self.raw(self.B, name, "x", mt=OLD)
+        self.m.clean_temp([self.B])
+        self.assertEqual(sorted(os.listdir(self.B)), [".mirror-abcd1234.keep", ".state-user-note"])
+
+    def test_unknown_archive_value_keeps_index_entry(self):
+        self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 1, "archived": ["local_1"]}))
+        self.put(self.B, "local_1", isArchived="maybe")
+        self.m.sync_idx(self.B, self.m.Ctx(to_file=False), lambda: True, quiet=False)
+        with open(os.path.join(self.B, "archived-sessions.idx")) as f:
+            self.assertEqual(json.load(f)["archived"], ["local_1"])
+
+    def test_index_of_unknown_version_left_alone(self):
+        self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 99, "archived": ["local_1"]}))
+        self.put(self.B, "local_1", isArchived=False)
+        self.assertFalse(self.m.sync_idx(self.B, self.m.Ctx(to_file=False), lambda: True, quiet=False))
+
+    def test_nan_is_not_a_session(self):
+        self.raw(self.A, "local_1.json", '{"sessionId":"local_1","cliSessionId":"x","n":NaN}')
+        self.assertEqual(self.m.read_session(os.path.join(self.A, "local_1.json"))[0], "invalid")
+
+    def test_merge_dry_run_counts_the_missing_signed_in_folder(self):
+        shutil.rmtree(self.A)
+        self.put(self.B, "local_1")
+        env = dict(os.environ, HOME=self.home)
+        r = subprocess.run(["/usr/bin/python3", SCRIPT, "--merge", "--force", "--dry-run"],
+                           capture_output=True, text=True, env=env)
+        self.assertIn("2 change(s) would be done", r.stdout)
+        self.assertFalse(os.path.exists(self.A))
+
+    def test_one_off_reports_failure(self):
+        self.put(self.A, "local_1")
+        os.chmod(self.B, 0o500)
+        try:
+            env = dict(os.environ, HOME=self.home)
+            r = subprocess.run(["/usr/bin/python3", SCRIPT], capture_output=True, text=True, env=env)
+        finally:
+            os.chmod(self.B, 0o700)
+        self.assertEqual(r.returncode, 1)
+
+
 class Switching(Base):
     def test_last_edit_before_switch_reaches_the_new_account_later(self):
         # A saves, then the user switches to B before the edit settles.

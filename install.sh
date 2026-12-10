@@ -15,9 +15,9 @@ echo "Checking that the mirror can read your Claude data..."
 mkdir -p "$HOME/Library/LaunchAgents" "$DATA"
 chmod 700 "$DATA"
 touch "$DATA/errors.log" && chmod 600 "$DATA/errors.log"
-cp "$DIR/claude_session_mirror.py" "$DATA/claude_session_mirror.py.new"
-chmod 600 "$DATA/claude_session_mirror.py.new"
-mv "$DATA/claude_session_mirror.py.new" "$DATA/claude_session_mirror.py"
+PROG="$DATA/claude_session_mirror.py"
+cp "$DIR/claude_session_mirror.py" "$PROG.new"
+chmod 600 "$PROG.new"
 NEW="$PLIST.new"
 /usr/bin/python3 - "$NEW" "$LABEL" "$DATA/claude_session_mirror.py" "$DATA/errors.log" <<'PY'
 import plistlib, sys
@@ -40,6 +40,7 @@ plutil -lint "$NEW" >/dev/null || { rm -f "$NEW"; echo "Not installed: the gener
 # Swap in the new job; if it does not load, put the old one back.
 OLD=""
 if [ -f "$PLIST" ]; then OLD="$PLIST.old"; cp -p "$PLIST" "$OLD"; fi
+if [ -f "$PROG" ]; then cp -p "$PROG" "$PROG.old"; fi
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 # bootout returns before the job is gone; loading again too early fails with error 5
 i=0
@@ -47,8 +48,10 @@ while [ $i -lt 20 ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; do
   sleep 0.5; i=$((i + 1))
 done
 mv "$NEW" "$PLIST"
+mv "$PROG.new" "$PROG"
 if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
   echo "Could not load the new job."
+  if [ -f "$PROG.old" ]; then mv "$PROG.old" "$PROG"; fi
   if [ -n "$OLD" ]; then
     mv "$OLD" "$PLIST" && launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "The previous job was restored."
   else
@@ -57,6 +60,7 @@ if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
   exit 1
 fi
 if [ -n "$OLD" ]; then rm -f "$OLD"; fi
+rm -f "$PROG.old"
 i=0
 while [ $i -lt 30 ] && ! launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q "state = running"; do
   sleep 1; i=$((i + 1))
