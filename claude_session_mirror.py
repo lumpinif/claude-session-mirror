@@ -18,10 +18,11 @@ Rules of a mirror round:
 - A ledger remembers, for each folder, which version of each session it last had, and which version
   was last mirrored. A change made on top of the last mirrored version wins. A change made on top of
   an older copy (for example in an account that had not received the latest version yet) is a
-  conflict: the newest one by modification time wins, and every other version is saved to
-  conflicts/ in the data folder. Before any version is replaced it is saved there too, unless it was
-  once the mirrored version. Without history (first run), the newest copy by modification time wins.
-- If any account folder cannot be listed, the round does nothing.
+  conflict: the newest one by modification time wins. Without history (first run), the newest copy
+  by modification time wins.
+- Every version the mirror replaces is kept first, compressed, in replaced/ in the data folder
+  (the last few per session).
+- If any account folder or the ledger cannot be read, the round does nothing.
 - A file is used only if it is a regular file with valid session JSON that has not changed for 2 s.
   The bytes written are the bytes that were checked; writes are atomic and keep the source's
   modification time. Right before each write the target file and the signed-in account are checked
@@ -34,7 +35,7 @@ Rules of a mirror round:
 
 --merge (with the app quit) writes every folder, the signed-in one included, once.
 """
-import argparse, contextlib, copy, datetime, fcntl, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import argparse, contextlib, copy, datetime, fcntl, gzip, hashlib, json, os, re, signal, stat, subprocess, sys, tempfile, time, zlib
 
 HOME = os.path.expanduser("~")
 APP = os.path.join(HOME, "Library", "Application Support", "Claude")
@@ -43,7 +44,7 @@ DATA = os.path.join(HOME, "Library", "Application Support", "claude-session-mirr
 LOG = os.path.join(DATA, "mirror.log")
 STATE = os.path.join(DATA, "state.json")
 LOCK = os.path.join(DATA, "lock")
-CONFLICTS = os.path.join(DATA, "conflicts")
+KEPT = os.path.join(DATA, "replaced")
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 NAME = re.compile(r"^local_[A-Za-z0-9_-]+\.json$")
@@ -51,7 +52,7 @@ QUIET_NS = 2 * 10**9
 MAX_SIZE = 4 * 1024 * 1024  # a session file is a few KB
 SETTLE = 15
 LOG_MAX = 1024 * 1024
-KEEP_CONFLICTS_DAYS = 30
+KEEP_PER_SESSION = 3  # earlier versions kept per session, compressed
 
 
 class Ctx:
@@ -110,7 +111,13 @@ def scopes():
         return out
     for acct in sorted(os.listdir(SESS)):
         ap = os.path.join(SESS, acct)
-        if not UUID.match(acct) or os.path.islink(ap) or not os.path.isdir(ap):
+        if not UUID.match(acct):
+            continue
+        try:
+            st = os.lstat(ap)
+        except OSError as e:
+            raise ScanError(f"cannot look at account folder {acct[:8]}: {e.strerror}")
+        if not stat.S_ISDIR(st.st_mode):
             continue
         try:
             orgs = sorted(os.listdir(ap))
@@ -118,7 +125,13 @@ def scopes():
             raise ScanError(f"cannot list account folder {acct[:8]}: {e.strerror}")
         for org in orgs:
             p = os.path.join(ap, org)
-            if UUID.match(org) and not os.path.islink(p) and os.path.isdir(p):
+            if not UUID.match(org):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                raise ScanError(f"cannot look at {acct[:8]}/{org[:8]}: {e.strerror}")
+            if stat.S_ISDIR(st.st_mode):
                 out.append(p)
     return out
 
@@ -235,7 +248,7 @@ def read_session(path, quiet=True):
 # ---------------------------------------------------------------- the ledger
 
 def new_ledger():
-    return {"v": 1, "seen": {}, "latest": {}, "winners": {}}
+    return {"v": 1, "seen": {}, "latest": {}}
 
 
 def load_ledger(ctx):
@@ -244,8 +257,7 @@ def load_ledger(ctx):
             led = json.load(f)
         if (isinstance(led, dict) and led.get("v") == 1 and isinstance(led.get("seen"), dict)
                 and isinstance(led.get("latest"), dict)):
-            if not isinstance(led.get("winners"), dict):
-                led["winners"] = {}
+            led.pop("winners", None)  # from an earlier version of this tool
             return led
         raise LedgerError("state.json has an unknown shape")
     except FileNotFoundError:
@@ -269,49 +281,46 @@ def save_ledger(led):
             os.unlink(tmp)
 
 
-def save_conflict(ctx, n, d, b, digest):
-    """Keep a version before it is replaced. Returns the path it was saved to."""
-    day = datetime.date.today().strftime("%Y%m%d")
-    folder = os.path.join(CONFLICTS, day)
-    path = os.path.join(folder, f"{n[:-5]}.{short(d).replace('/', '-')}.{digest[:12]}.json")
+def keep_version(ctx, n, b, digest):
+    """Save a version of session n before it is replaced, compressed, in replaced/<session>/.
+    Keeps the last KEEP_PER_SESSION versions per session. Returns the path."""
+    folder = os.path.join(KEPT, n[:-5])
+    try:
+        have = sorted(x for x in os.listdir(folder) if re.match(r"^\d{6}-[0-9a-f]{12}\.json\.gz$", x))
+    except FileNotFoundError:
+        have = []
+    for x in have:
+        if x[7:19] == digest[:12]:
+            try:
+                with gzip.open(os.path.join(folder, x)) as f:
+                    if hashlib.sha256(f.read()).hexdigest() == digest:
+                        return os.path.join(folder, x)  # already kept, intact
+            except (OSError, EOFError, zlib.error):
+                pass
+    seq = int(have[-1][:6]) + 1 if have else 1
+    path = os.path.join(folder, f"{seq % 1000000:06d}-{digest[:12]}.json.gz")
     if ctx.dry:
         return path
-    private_dir(CONFLICTS)
+    private_dir(KEPT)
     private_dir(folder)
-    i = 1
-    while os.path.exists(path):
+    fd, tmp = tempfile.mkstemp(prefix=".kept-", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as f:
+                f.write(b)
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    for x in (have + [os.path.basename(path)])[:-KEEP_PER_SESSION]:
         try:
-            with open(path, "rb") as f:
-                if hashlib.sha256(f.read()).hexdigest() == digest:
-                    return path  # already saved, intact
+            os.unlink(os.path.join(folder, x))
         except OSError:
             pass
-        i += 1
-        path = re.sub(r"(\.\d+)?\.json$", f".{i}.json", path)
-    if True:
-        fd, tmp = tempfile.mkstemp(prefix=".conflict-", dir=folder)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(b)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
     return path
-
-
-def prune_conflicts():
-    cutoff = (datetime.date.today() - datetime.timedelta(days=KEEP_CONFLICTS_DAYS)).strftime("%Y%m%d")
-    try:
-        days = os.listdir(CONFLICTS)
-    except OSError:
-        return
-    for day in days:
-        if re.match(r"^\d{8}$", day) and day < cutoff:
-            shutil.rmtree(os.path.join(CONFLICTS, day), ignore_errors=True)
 
 
 # ---------------------------------------------------------------- writing
@@ -413,7 +422,7 @@ def decide(ctx, n, ok, led):
     """Pick the version of session n to mirror. ok: folder -> ("ok", bytes, digest, archived, mtime).
 
     Returns (source folder, ledger_mode) or (None, _) to leave the session alone this round.
-    Saves every losing version of a conflict to conflicts/."""
+    Picks only: whatever it replaces is kept by mirror_round."""
     latest = led["latest"].get(n)
     seen = lambda d: led["seen"].get(rel(d) + "/" + n)
     holders = [d for d in ok if ok[d][2] == latest]
@@ -428,14 +437,6 @@ def decide(ctx, n, ok, led):
         return src, False
     if not fresh:
         return max(holders, key=lambda d: ok[d][4]), True
-    older = [d for d in fresh if ok[d][2] in led.get("winners", {}).get(n, [])]
-    if older and holders:
-        # a copy went back to a version mirrored earlier (an old copy written back, a restored backup):
-        # keep the current version before it can be replaced
-        h = max(holders, key=lambda d: ok[d][4])
-        p = save_conflict(ctx, n, h, ok[h][1], ok[h][2])
-        ctx.log(f"note {n}: {short(older[0])} went back to an earlier version; "
-                f"the current one is saved in {os.path.relpath(p, DATA)}")
     contenders = {}  # digest -> folder with the newest copy of it
     for d in fresh:
         if ok[d][2] not in contenders or ok[d][4] > ok[contenders[ok[d][2]]][4]:
@@ -449,11 +450,8 @@ def decide(ctx, n, ok, led):
             ctx.log(f"conflict {n}: versions differ with the same time; left alone", once_key=("tie", n, ok[src][4]))
             ctx.problems += 1
             return None, True
-        for d in contenders.values():
-            if d != src:
-                p = save_conflict(ctx, n, d, ok[d][1], ok[d][2])
-                ctx.log(f"conflict {n}: kept the newer version from {short(src)}; "
-                        f"the version from {short(d)} is saved in {os.path.relpath(p, DATA)}")
+        ctx.log(f"conflict {n}: the newer version from {short(src)} wins; "
+                f"the others are kept in replaced/ when they are replaced", once_key=("conflict", n, ok[src][2]))
     return src, True
 
 
@@ -462,11 +460,10 @@ def decide(ctx, n, ok, led):
 def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, led=None):
     """Bring every folder in `writable` to the chosen version of each session found in `readable`.
 
-    If any folder cannot be listed, nothing is done this round. Before a version is replaced, it is
-    saved to conflicts/ unless it was once the mirrored version (so another copy of it was made).
+    If any folder cannot be listed, nothing is done this round. Every version that is replaced is
+    kept first (see keep_version).
     Returns the number of changes made (in a dry run: that would be made), index updates included."""
     led = copy.deepcopy(led) if (led is not None and ctx.dry) else (led if led is not None else new_ledger())
-    led.setdefault("winners", {})
     listed = {}
     for d in dict.fromkeys(readable + writable):
         if not os.path.lexists(d) and d in writable:
@@ -498,6 +495,10 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
             if waiting:
                 continue  # wait until every copy has settled and can be read
             ok = {d: r for d, r in copies.items() if r[0] == "ok"}
+            for d, r in copies.items():
+                if r[0] == "invalid" and d not in writable:
+                    ctx.log(f"{n} in {short(d)} is not a session file this tool understands; it is left alone",
+                            once_key=("badsrc", d, n))
             if not ok:
                 if any(r[0] == "invalid" for r in copies.values()):
                     ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
@@ -506,13 +507,13 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
             if src is None:
                 continue
             _, b, digest, _, mt, _ = ok[src]
-            winners = led["winners"].setdefault(n, [])
             now_in = {d: ok[d][2] for d in ok}
             for t in writable:
                 r = copies.get(t)
                 if r is not None and r[0] != "ok":
                     ctx.log(f"skip {n} in {short(t)}: existing file is not a session file this tool understands",
                             once_key=("badtarget", t, n))
+                    ctx.problems += 1
                     continue
                 if r is not None and r[2] == digest:
                     continue
@@ -520,9 +521,14 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                     continue
                 if not allowed(t):
                     continue
-                if r is not None and r[2] not in winners:
-                    path = save_conflict(ctx, n, t, r[1], r[2])
-                    ctx.log(f"kept {n} from {short(t)} before replacing it: {os.path.relpath(path, DATA)}")
+                if r is not None:
+                    try:
+                        keep_version(ctx, n, r[1], r[2])
+                    except OSError as e:
+                        ctx.log(f"cannot keep a copy of {n} from {short(t)} ({e.strerror}); not replacing it",
+                                once_key=("kerr", t, n))
+                        ctx.problems += 1
+                        continue
                 try:
                     done = ctx.dry or write_atomic(os.path.join(t, n), b, mt, lambda: allowed(t),
                                                    r[5] if r is not None else None, newer_only=not ledger_mode)
@@ -535,9 +541,6 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                     changes += 1
                     now_in[t] = digest
             led["latest"][n] = digest
-            if digest not in winners and sum(1 for h in now_in.values() if h == digest) >= 2:
-                winners.append(digest)  # copies of it exist now, so it may later be replaced without a backup
-                del winners[:-8]
             for d, h in now_in.items():
                 led["seen"][rel(d) + "/" + n] = h
         except Exception as e:  # one bad session must not stop the others
@@ -547,9 +550,8 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
         del _cache[p]
     if names:
         present = set(names)
-        for table in (led["latest"], led["winners"]):
-            for n in [n for n in table if n not in present]:
-                del table[n]
+        for n in [n for n in led["latest"] if n not in present]:
+            del led["latest"][n]
         for k in [k for k in led["seen"] if k.rsplit("/", 1)[-1] not in present]:
             del led["seen"][k]
     for t in writable:
@@ -586,10 +588,10 @@ class Locked:
 
 def clean_temp(folders):
     """Remove temp files this tool left behind when it was stopped mid-write (older than a minute):
-    .mirror-* in the given session folders, .state-* in the data folder, .conflict-* in conflicts/."""
+    .mirror-* in the given session folders, .state-* in the data folder, .kept-* in replaced/."""
     places = [(d, "mirror") for d in folders] + [(DATA, "state")]
     try:
-        places += [(os.path.join(CONFLICTS, x), "conflict") for x in os.listdir(CONFLICTS)]
+        places += [(os.path.join(KEPT, x), "kept") for x in os.listdir(KEPT)]
     except OSError:
         pass
     for d, kind in places:
@@ -631,10 +633,10 @@ def loop(interval):
                 with Locked():
                     if cleaned_on != datetime.date.today():
                         clean_temp(writable)
-                        prune_conflicts()
                         cleaned_on = datetime.date.today()
                     try:
-                        led = load_ledger(ctx) if os.path.exists(STATE) else led  # --merge may have run
+                        if os.path.exists(STATE) or led is None:
+                            led = load_ledger(ctx)  # --merge may have run, or the ledger was moved away
                     except LedgerError as e:
                         ctx.log(f"not mirroring: {e}. Move it away to start without history.", once_key=("led", str(e)))
                         led = None
@@ -687,8 +689,16 @@ def status():
         except LedgerError as e:
             print(f"  nothing: {e}. Move it away to start without history.")
             return 1
-        if not mirror_round(Ctx(dry=True, to_file=False), [d for d in all_ if d != act], all_, led=led):
+        pctx = Ctx(dry=True, to_file=False)
+        if not mirror_round(pctx, [d for d in all_ if d != act], all_, led=led):
             print("  nothing")
+        for d in all_:
+            if d != act and not os.access(d, os.W_OK | os.X_OK):
+                print(f"  cannot write to {short(d)}")
+                pctx.problems += 1
+        if pctx.problems:
+            print("some of it cannot be done now; see the lines above")
+            return 1
     return 0 if act is not None and not bad else 1
 
 
@@ -737,10 +747,12 @@ def one_off(a):
             return True
 
         with (contextlib.nullcontext() if a.dry_run else Locked()):
-            if act is not None and not os.path.isdir(act) and not a.dry_run and app_still_quit(act):
-                private_dir(act)  # the signed-in account has no sidebar folder yet
             led = load_ledger(ctx)
-            all_ = scopes() + ([act] if a.dry_run and act is not None and act not in scopes() else [])
+            found = scopes()
+            if act is not None and act not in found and not a.dry_run and app_still_quit(act):
+                private_dir(act)  # the signed-in account has no sidebar folder yet
+                found = scopes()
+            all_ = found + ([act] if a.dry_run and act is not None and act not in found else [])
             n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False, led=led)
             if not a.dry_run:
                 save_ledger(led)
@@ -757,6 +769,9 @@ def one_off(a):
     with (contextlib.nullcontext() if a.dry_run else Locked()):
         led = load_ledger(ctx)
         all_ = scopes()
+        if act not in all_:
+            sys.exit("the signed-in account has no Code sidebar folder; open the Code tab once, "
+                     "or quit the app and use --merge")
         n = mirror_round(ctx, [d for d in all_ if d != act], all_, others_allowed(act), led=led)
         if not a.dry_run:
             save_ledger(led)

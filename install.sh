@@ -37,18 +37,7 @@ with open(plist, "wb") as f:
 PY
 plutil -lint "$NEW" >/dev/null || { rm -f "$NEW"; echo "Not installed: the generated plist is invalid."; exit 1; }
 
-# Swap in the new job; if it does not load, put the old one back.
-OLD=""
-if [ -f "$PLIST" ]; then OLD="$PLIST.old"; cp -p "$PLIST" "$OLD"; fi
-if [ -f "$PROG" ]; then cp -p "$PROG" "$PROG.old"; fi
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-# bootout returns before the job is gone; loading again too early fails with error 5
-i=0
-while [ $i -lt 20 ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; do
-  sleep 0.5; i=$((i + 1))
-done
-mv "$NEW" "$PLIST"
-mv "$PROG.new" "$PROG"
+# Swap in the new job; if anything fails, put the old one back.
 rollback() {
   echo "$1"
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
@@ -64,6 +53,17 @@ rollback() {
   fi
   exit 1
 }
+OLD=""
+if [ -f "$PLIST" ]; then OLD="$PLIST.old"; cp -p "$PLIST" "$OLD"; fi
+if [ -f "$PROG" ]; then cp -p "$PROG" "$PROG.old"; fi
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# bootout returns before the job is gone; loading again too early fails with error 5
+i=0
+while [ $i -lt 20 ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; do
+  sleep 0.5; i=$((i + 1))
+done
+mv "$NEW" "$PLIST" || rollback "Could not put the new plist in place."
+mv "$PROG.new" "$PROG" || rollback "Could not put the new program in place."
 launchctl bootstrap "gui/$(id -u)" "$PLIST" || rollback "Could not load the new job."
 i=0
 while [ $i -lt 30 ] && ! launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q "state = running"; do

@@ -68,11 +68,14 @@ class Base(unittest.TestCase):
         return self.m.mirror_round(ctx, [d for d in all_ if d != act], all_, self.m.others_allowed(act), led=self.led)
 
     def conflicts(self):
+        """Titles of every version kept before it was replaced."""
+        import gzip
         out = []
-        for root, _, files in os.walk(self.m.CONFLICTS):
+        for root, _, files in os.walk(self.m.KEPT):
             for f in files:
-                with open(os.path.join(root, f)) as fh:
-                    out.append(json.load(fh)["title"])
+                if f.endswith(".json.gz"):
+                    with gzip.open(os.path.join(root, f)) as fh:
+                        out.append(json.load(fh)["title"])
         return sorted(out)
 
 
@@ -232,7 +235,7 @@ class Ledger(Base):
         self.put(self.B, "local_1", mt=OLD + 2 * 10**9, title="B edit on old copy")
         self.round()
         self.assertEqual(self.get(self.A, "local_1")["title"], "B edit on old copy")
-        self.assertEqual(self.conflicts(), ["A rename"])  # nothing lost silently
+        self.assertEqual(self.conflicts(), ["A rename", "before"])  # nothing lost silently
 
     def test_clean_change_wins_even_with_an_older_clock(self):
         self.put(self.A, "local_1", mt=OLD, title="v1")
@@ -242,7 +245,7 @@ class Ledger(Base):
         self.put(self.A, "local_1", mt=OLD - 3600 * 10**9, title="v2")  # clock went back
         self.round()
         self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
-        self.assertEqual(self.conflicts(), [])
+        self.assertEqual(self.conflicts(), ["v1"])  # only the replaced older version
 
     def test_two_changes_since_sync_newest_wins_other_saved(self):
         for d in (self.A, self.B, self.C):
@@ -264,7 +267,7 @@ class Ledger(Base):
         self.signin(self.C)
         self.round()
         self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
-        self.assertEqual(self.conflicts(), [])
+        self.assertEqual(self.conflicts(), ["v1"])  # only the replaced older version
 
     def test_cli_keeps_history_between_runs(self):
         self.put(self.A, "local_1", mt=OLD, title="v1")
@@ -394,13 +397,47 @@ class RoundFive(Base):
         self.assertEqual(self.conflicts(), ["only in A"])
 
     def test_damaged_backup_is_not_trusted(self):
+        import gzip, hashlib
         ctx = self.m.Ctx(to_file=False)
-        p = self.m.save_conflict(ctx, "local_1.json", self.B, b"content", "d" * 64)
+        h = hashlib.sha256(b"content").hexdigest()
+        p = self.m.keep_version(ctx, "local_1.json", b"content", h)
         open(p, "w").close()  # truncated
-        import hashlib
-        q = self.m.save_conflict(ctx, "local_1.json", self.B, b"content", hashlib.sha256(b"content").hexdigest())
-        with open(q, "rb") as f:
+        q = self.m.keep_version(ctx, "local_1.json", b"content", h)
+        self.assertNotEqual(p, q)
+        with gzip.open(q) as f:
             self.assertEqual(f.read(), b"content")
+
+    def test_only_the_last_versions_per_session_are_kept(self):
+        import hashlib
+        ctx = self.m.Ctx(to_file=False)
+        for i in range(5):
+            b = f"v{i}".encode()
+            self.m.keep_version(ctx, "local_1.json", b, hashlib.sha256(b).hexdigest())
+        self.assertEqual(len(os.listdir(os.path.join(self.m.KEPT, "local_1"))), self.m.KEEP_PER_SESSION)
+
+    def test_stale_write_back_keeps_the_rename(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="important rename")
+        self.signin(self.C)
+        self.round()  # rename reaches B
+        self.put(self.C, "local_1", mt=OLD + 2 * 10**9, title="base", lastOpened=1)  # old copy saved again
+        self.signin(self.A)
+        self.round()
+        self.signin(self.C)
+        self.round()
+        self.assertIn("important rename", self.conflicts())
+
+    def test_unreadable_org_folder_stops_the_round(self):
+        parent = os.path.dirname(self.C)
+        self.put(self.A, "local_1")
+        os.chmod(parent, 0o400)  # can list names, cannot look inside
+        try:
+            with self.assertRaises(self.m.ScanError):
+                self.m.scopes()
+        finally:
+            os.chmod(parent, 0o700)
 
     def test_cleanup_leaves_other_kinds_in_session_folders(self):
         for name in (".state-abcdefgh", ".conflict-abc12345"):
