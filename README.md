@@ -1,6 +1,6 @@
 # claude-session-mirror
 
-Use more than one Claude account on the same Mac and keep **one Code sidebar**: the same sessions, the same archive state, in every account.
+Use more than one Claude account on the same Mac and keep **one Code sidebar**: the same sessions and the same archive state in every account.
 
 Unofficial. Not affiliated with Anthropic. macOS only. One Python file, no dependencies.
 
@@ -10,15 +10,15 @@ The Claude desktop app keeps a separate Code sidebar for each account. Sign in w
 
 ## What it does
 
-- Every session you have in one account shows up in the others, and you can continue it there.
+- Sessions of the account you are signed in to are copied to your other accounts, so they are in the sidebar there too and you can continue them.
 - New sessions, renames and other changes follow within seconds.
-- Archive a session in one account, and it is archived in all of them.
-- Delete a session in one account, and the other accounts' copies move to a trash folder you can restore from. Nothing is deleted.
-- A third account works the same way: sign in once, and it is included.
+- Archive a session in one account, and it is archived in the others.
+- A third account works the same way: sign in to it once, then run `--merge` (below).
 
 What it does **not** do:
 
-- It does not sign you in or switch accounts. It never reads or writes credentials, tokens or cookies.
+- **It does not mirror deletions.** A session you delete in one account stays in the others. To remove a session everywhere, archive it. (Mirroring deletions safely is hard: an account that was signed out cannot tell "deleted" from "not seen yet", and a wrong guess loses data.)
+- It does not sign you in or switch accounts. It does not read or write credentials, tokens or cookies.
 - It does not start, quit or open the Claude app.
 - It does not share per-account settings: plugins, connectors, scheduled tasks and the sidebar's own layout stay separate.
 
@@ -30,63 +30,86 @@ The desktop app stores one small JSON file per sidebar session:
 ~/Library/Application Support/Claude/claude-code-sessions/<account id>/<organization id>/local_<id>.json
 ```
 
-The conversation itself is in `~/.claude/projects/`, which all accounts on the Mac already share. A session file is only the sidebar's pointer to it: title, folder, archived flag.
+The conversation itself is in `~/.claude/projects/`, which all accounts on the Mac already share. The session file holds what the sidebar shows (title, folder, archived flag) and points to the conversation.
 
-So the script copies those files between the account folders:
+The script copies those files between the account folders:
 
-1. The account that is signed in now is the source. The script reads which one it is from two id fields in the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`). It reads nothing else there.
-2. Every 5 seconds, it copies the source's new or changed session files to the other accounts' folders. The app does not use those folders while their accounts are signed out, so nothing is written under the app's feet.
-3. It copies a file only when the target is missing or older. It never overwrites a newer file. Copies are atomic (temp file, then rename).
-4. The archived flag lives in the file, so archiving follows automatically. The script also updates each target's `archived-sessions.idx`.
-5. When a session disappears from the source, it moves the other copies to `~/Library/Application Support/claude-session-mirror/trash/`. If more than 3 disappear at once, it treats that as an accident and moves nothing.
+1. **Source.** The account that is signed in now is the source. The script takes two fields from the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`) and uses nothing else from that file.
+2. **Copy.** Every 5 seconds it copies the source's session files to the other accounts' folders, where the target is missing or older. The app does not use those folders while their accounts are signed out.
+3. **Never overwrite newer.** A newer target is never replaced. If two copies have the same time but different content, the script logs a conflict and leaves both alone.
+4. **Only finished, valid files.** A file is copied only when it is valid session JSON, has not changed for 2 seconds, and did not change while it was read. The bytes written are the bytes that were checked. Writes are atomic (temp file, then rename).
+5. **Account switches.** After the signed-in account changes, the script waits 15 seconds before copying, and a round stops as soon as it sees the account change.
+6. **Archive.** The archived flag is in the session file, so archiving follows. The script also keeps each target's `archived-sessions.idx` in line with its files.
 
-The app reads these files when it starts or switches accounts. After you switch, you see the other account's sessions. If one is missing, quit and reopen the app once.
+It writes only `local_*.json` and `archived-sessions.idx`. Other files in those folders (scheduled tasks, plugin state, backlog) are not touched.
+
+**When the app shows the copies.** On our Mac, the app read these files when it started, and a copied session appeared after quitting and reopening the app. We have not tested every app version or every way of switching accounts. If a session is missing after a switch, quit the app (⌘Q) and open it again.
 
 ## Install
 
+**1. Back up first.** Quit the Claude app, then:
+
 ```sh
-git clone <this repo> ~/claude-session-mirror
-cd ~/claude-session-mirror
+cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-code-sessions-backup
 ```
 
-First, bring the sessions of your other accounts into the one you are signed in to, and check what would happen:
+**2. Get the script.**
+
+```sh
+git clone https://github.com/lumpinif/claude-session-mirror.git ~/claude-session-mirror
+cd ~/claude-session-mirror
+/usr/bin/python3 claude_session_mirror.py --status
+```
+
+**3. Bring your other accounts' sessions into the signed-in one.** With the app still quit:
 
 ```sh
 /usr/bin/python3 claude_session_mirror.py --merge --dry-run
 /usr/bin/python3 claude_session_mirror.py --merge
 ```
 
-Quit the Claude app (⌘Q) and open it again. Your other accounts' sessions are now in the sidebar.
+Open the app. Your other accounts' sessions are now in the sidebar.
 
-Then install the background job. It starts at login and keeps running:
+**4. Install the background job.** It starts at login and keeps running. It never starts the Claude app.
 
 ```sh
 ./install.sh
 ```
 
-Check on it at any time:
+If you move the folder later, run `./install.sh` again.
+
+**Check on it:**
 
 ```sh
 /usr/bin/python3 claude_session_mirror.py --status
 tail ~/Library/Application\ Support/claude-session-mirror/mirror.log
 ```
 
-Uninstall:
+**Uninstall:**
 
 ```sh
 ./uninstall.sh
 ```
 
-Back up `~/Library/Application Support/Claude/claude-code-sessions` before the first `--merge` if you want a way back: `cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-code-sessions-backup`.
+Session files stay as they are. To go back fully, quit the app and restore the backup from step 1.
+
+**When you add another account:** sign in to it once, quit the app, run `--merge`, open the app.
 
 ## Good to know
 
-- **Internal format.** This relies on how the app stores its sidebar today. It is not a public API and can change with any update. If it does, the script copies files the app no longer reads. It does not break the app, but check `--status` after big updates.
-- **Model per session.** A session may come back with a different model in another account, because accounts can have different models available. Check the model picker before you continue.
-- **Connectors.** The app relinks a session's connectors to the account that opens it. Connectors you have not authorized in that account are not available there.
-- **Prompt cache.** The first reply after you continue a session in another account may be slower, because the cache does not carry over between accounts.
+- **Internal format.** This relies on how the app stores its sidebar today. It is not a public API and can change with any update. The script skips files that do not look like session files, but it cannot know what a future app version expects. Check `--status` and the sidebar after app updates.
+- **Model per session.** On our Mac, a session sometimes came back with a different model in another account, because accounts can have different models available. Check the model picker before you continue.
+- **Connectors.** On our Mac, the app relinked a session's connectors to the account that opened it. Connectors you have not authorized in that account are not available there.
 - **Your data goes where you continue.** Continuing a session in another account sends its conversation to that account's organization. Keep that in mind with work and personal accounts.
-- **Your terms still apply.** This only moves your own local files. How you use your accounts is between you and Anthropic's terms.
+- **Your terms still apply.** This only copies your own local files. How you use your accounts is governed by Anthropic's terms.
+
+## Tests
+
+```sh
+/usr/bin/python3 -m unittest discover -s tests
+```
+
+Every test runs in a temporary fake home folder. Nothing touches your real data.
 
 ## Files
 
@@ -94,7 +117,8 @@ Back up `~/Library/Application Support/Claude/claude-code-sessions` before the f
 |---|---|
 | `claude_session_mirror.py` | The mirror. `--status`, `--merge`, `--dry-run`, `--loop N` |
 | `install.sh` / `uninstall.sh` | Add or remove the login item (`~/Library/LaunchAgents/local.claude-session-mirror.plist`) |
-| `~/Library/Application Support/claude-session-mirror/` | Log, state and trash. Created on first run |
+| `tests/` | Tests, run against fake folders |
+| `~/Library/Application Support/claude-session-mirror/` | Log. Created on first real run |
 
 ## License
 

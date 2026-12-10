@@ -1,7 +1,13 @@
 #!/bin/sh
-# Stop claude-session-mirror and remove its login item. Session files and the trash folder stay as they are.
-set -eu
+# Stop claude-session-mirror and remove its login item. Session files and the log stay as they are.
+set -u
 LABEL="local.claude-session-mirror"
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
-echo "Removed. Logs and trash stay in: $HOME/Library/Application Support/claude-session-mirror"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  if ! launchctl bootout "gui/$(id -u)/$LABEL"; then
+    echo "Could not stop $LABEL. The plist was left in place: $PLIST"
+    exit 1
+  fi
+fi
+rm -f "$PLIST"
+echo "Removed. The log stays in: $HOME/Library/Application Support/claude-session-mirror"
