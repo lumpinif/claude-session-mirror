@@ -14,6 +14,7 @@ echo "Checking that the mirror can read your Claude data..."
 
 mkdir -p "$HOME/Library/LaunchAgents" "$DATA"
 chmod 700 "$DATA"
+touch "$DATA/errors.log" && chmod 600 "$DATA/errors.log"
 cp "$DIR/claude_session_mirror.py" "$DATA/claude_session_mirror.py.new"
 chmod 600 "$DATA/claude_session_mirror.py.new"
 mv "$DATA/claude_session_mirror.py.new" "$DATA/claude_session_mirror.py"
@@ -40,6 +41,11 @@ plutil -lint "$NEW" >/dev/null || { rm -f "$NEW"; echo "Not installed: the gener
 OLD=""
 if [ -f "$PLIST" ]; then OLD="$PLIST.old"; cp -p "$PLIST" "$OLD"; fi
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# bootout returns before the job is gone; loading again too early fails with error 5
+i=0
+while [ $i -lt 20 ] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; do
+  sleep 0.5; i=$((i + 1))
+done
 mv "$NEW" "$PLIST"
 if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
   echo "Could not load the new job."
