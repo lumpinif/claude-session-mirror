@@ -95,6 +95,14 @@ def rel(p):
 
 # ---------------------------------------------------------------- folders and accounts
 
+class ScanError(Exception):
+    pass
+
+
+class LedgerError(Exception):
+    pass
+
+
 def scopes():
     """Real <account uuid>/<organization uuid> folders, no links."""
     out = []
@@ -106,8 +114,8 @@ def scopes():
             continue
         try:
             orgs = sorted(os.listdir(ap))
-        except OSError:
-            continue
+        except OSError as e:
+            raise ScanError(f"cannot list account folder {acct[:8]}: {e.strerror}")
         for org in orgs:
             p = os.path.join(ap, org)
             if UUID.match(org) and not os.path.islink(p) and os.path.isdir(p):
@@ -141,10 +149,6 @@ def app_running():
     return any(l.strip().endswith(".app/Contents/MacOS/Claude") for l in out.splitlines())
 
 
-class ScanError(Exception):
-    pass
-
-
 def session_names(d):
     """Names of local_*.json entries in d. Raises ScanError if d cannot be listed."""
     try:
@@ -156,6 +160,7 @@ def session_names(d):
 # ---------------------------------------------------------------- reading session files
 
 _cache = {}  # path -> (stat key, result)
+_future = {}  # path -> (stat key, first seen) for files dated in the future
 
 
 def _key(st):
@@ -187,6 +192,14 @@ def read_session(path, quiet=True):
     age = time.time_ns() - st1.st_mtime_ns
     if quiet and 0 <= age < QUIET_NS:
         return ("changing",)
+    if quiet and age < 0:
+        # dated in the future: wait until it has looked the same for QUIET_NS
+        first = _future.setdefault(path, (_key(st1), time.time_ns()))
+        if first[0] != _key(st1):
+            _future[path] = (_key(st1), time.time_ns())
+            return ("changing",)
+        if time.time_ns() - first[1] < QUIET_NS:
+            return ("changing",)
     hit = _cache.get(path)
     if hit and hit[0] == _key(st1):
         return hit[1]
@@ -213,7 +226,7 @@ def read_session(path, quiet=True):
     sid = os.path.basename(path)[:-5]
     if (isinstance(data, dict) and data.get("sessionId") == sid
             and isinstance(data.get("cliSessionId"), str) and data["cliSessionId"]):
-        a = data.get("isArchived", False)
+        a = data.get("isArchived")
         r = ("ok", b, hashlib.sha256(b).hexdigest(), a if isinstance(a, bool) else None, st3.st_mtime_ns, _key(st3))
     _cache[path] = (_key(st3), r)
     return r
@@ -234,12 +247,11 @@ def load_ledger(ctx):
             if not isinstance(led.get("winners"), dict):
                 led["winners"] = {}
             return led
-        ctx.log("state.json has an unknown shape; starting without history")
+        raise LedgerError("state.json has an unknown shape")
     except FileNotFoundError:
-        pass
-    except (ValueError, OSError):
-        ctx.log("state.json unreadable; starting without history")
-    return new_ledger()
+        return new_ledger()
+    except (ValueError, OSError) as e:
+        raise LedgerError(f"state.json cannot be read ({e})")
 
 
 def save_ledger(led):
@@ -266,7 +278,17 @@ def save_conflict(ctx, n, d, b, digest):
         return path
     private_dir(CONFLICTS)
     private_dir(folder)
-    if not os.path.exists(path):
+    i = 1
+    while os.path.exists(path):
+        try:
+            with open(path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() == digest:
+                    return path  # already saved, intact
+        except OSError:
+            pass
+        i += 1
+        path = re.sub(r"(\.\d+)?\.json$", f".{i}.json", path)
+    if True:
         fd, tmp = tempfile.mkstemp(prefix=".conflict-", dir=folder)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -368,7 +390,7 @@ def sync_idx(d, ctx, allowed, quiet=True):
     fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=d)
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(idx, f, separators=(",", ":"))
+            json.dump(idx, f, separators=(",", ":"), allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
@@ -378,10 +400,11 @@ def sync_idx(d, ctx, allowed, quiet=True):
             unchanged = False
         if unchanged and allowed():
             os.replace(tmp, idx_path)
+            return True
+        return False
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return True
 
 
 # ---------------------------------------------------------------- deciding one session
@@ -400,6 +423,7 @@ def decide(ctx, n, ok, led):
         src = max(ok, key=lambda d: ok[d][4])
         if any(r[4] == ok[src][4] and r[2] != ok[src][2] for r in ok.values()):
             ctx.log(f"conflict {n}: copies differ with the same time; left alone", once_key=("tie", n, ok[src][4]))
+            ctx.problems += 1
             return None, False
         return src, False
     if not fresh:
@@ -423,6 +447,7 @@ def decide(ctx, n, ok, led):
     if len(contenders) > 1:
         if any(ok[d][4] == ok[src][4] for d in contenders.values() if d != src):
             ctx.log(f"conflict {n}: versions differ with the same time; left alone", once_key=("tie", n, ok[src][4]))
+            ctx.problems += 1
             return None, True
         for d in contenders.values():
             if d != src:
@@ -510,8 +535,8 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                     changes += 1
                     now_in[t] = digest
             led["latest"][n] = digest
-            if digest not in winners:
-                winners.append(digest)
+            if digest not in winners and sum(1 for h in now_in.values() if h == digest) >= 2:
+                winners.append(digest)  # copies of it exist now, so it may later be replaced without a backup
                 del winners[:-8]
             for d, h in now_in.items():
                 led["seen"][rel(d) + "/" + n] = h
@@ -536,6 +561,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                 ctx.log(f"skip index: {e}", once_key=("scan", t))
             except Exception as e:
                 ctx.log(f"error on index in {short(t)}: {e!r}", once_key=("ierr", t, repr(e)))
+                ctx.problems += 1
     return changes
 
 
@@ -559,10 +585,15 @@ class Locked:
 
 
 def clean_temp(folders):
-    """Remove temp files this tool left behind when it was stopped mid-write (older than a minute).
-    Only names in the exact form tempfile gives them; only in the folders passed in."""
-    pat = re.compile(r"^\.(mirror|state|conflict)-[a-z0-9_]{8}$")
-    for d in folders:
+    """Remove temp files this tool left behind when it was stopped mid-write (older than a minute):
+    .mirror-* in the given session folders, .state-* in the data folder, .conflict-* in conflicts/."""
+    places = [(d, "mirror") for d in folders] + [(DATA, "state")]
+    try:
+        places += [(os.path.join(CONFLICTS, x), "conflict") for x in os.listdir(CONFLICTS)]
+    except OSError:
+        pass
+    for d, kind in places:
+        pat = re.compile(r"^\." + kind + r"-[a-z0-9_]{8}$")
         try:
             for n in os.listdir(d):
                 p = os.path.join(d, n)
@@ -586,7 +617,11 @@ def loop(interval):
             if act != last:
                 ctx.log(f"signed-in account: {short(act) if act else 'unknown'}")
                 last, since = act, time.monotonic()
-            all_ = scopes() if act else []
+            try:
+                all_ = scopes() if act else []
+            except ScanError as e:
+                ctx.log(f"skip round: {e}", once_key=("scan", str(e)))
+                all_, act = [], None
             if act and act not in all_:
                 # no such folder (yet): a new account, or config.json caught halfway through a switch.
                 # Writing now could hit the folder the app is opening, so wait.
@@ -595,14 +630,19 @@ def loop(interval):
                 writable = [d for d in all_ if d != act]
                 with Locked():
                     if cleaned_on != datetime.date.today():
-                        clean_temp(writable + [DATA])
+                        clean_temp(writable)
                         prune_conflicts()
                         cleaned_on = datetime.date.today()
-                    led = load_ledger(ctx) if os.path.exists(STATE) else led  # --merge may have run
-                    before = json.dumps(led, sort_keys=True)
-                    mirror_round(ctx, writable, all_, others_allowed(act), led=led)
-                    if json.dumps(led, sort_keys=True) != before:
-                        save_ledger(led)
+                    try:
+                        led = load_ledger(ctx) if os.path.exists(STATE) else led  # --merge may have run
+                    except LedgerError as e:
+                        ctx.log(f"not mirroring: {e}. Move it away to start without history.", once_key=("led", str(e)))
+                        led = None
+                    if led is not None:
+                        before = json.dumps(led, sort_keys=True)
+                        mirror_round(ctx, writable, all_, others_allowed(act), led=led)
+                        if json.dumps(led, sort_keys=True) != before:
+                            save_ledger(led)
         except Exception as e:
             ctx.log(f"error: {e!r}", once_key=("err", repr(e)))
         time.sleep(max(0.5, interval - (time.monotonic() - started)))
@@ -610,8 +650,12 @@ def loop(interval):
 
 def status():
     act = active_scope()
-    all_ = scopes()
     bad = 0
+    try:
+        all_ = scopes()
+    except ScanError as e:
+        print(f"cannot read the sessions folder: {e}")
+        all_, bad = [], 1
     if act is None:
         print("signed-in account: unknown (open the Claude app and sign in once)")
     else:
@@ -629,13 +673,20 @@ def status():
             r = read_session(os.path.join(d, n), quiet=False)
             if r[0] == "ok" and r[3]:
                 arch += 1
+            elif r[0] == "error":
+                bad += 1
+                print(f"  cannot read {n} in {short(d)}")
         print(f"  {short(d):20} {len(names):5} sessions, {arch} archived{'  <- signed in' if d == act else ''}")
     if len(all_) < 2:
         print("only one account folder found: sign in to your other account and open the Code tab once")
     if act is not None and not bad:
         print("a mirror round now would do:")
         _cache.clear()  # do not reuse reads made above without the settling check
-        led = load_ledger(Ctx(to_file=False))
+        try:
+            led = load_ledger(Ctx(to_file=False))
+        except LedgerError as e:
+            print(f"  nothing: {e}. Move it away to start without history.")
+            return 1
         if not mirror_round(Ctx(dry=True, to_file=False), [d for d in all_ if d != act], all_, led=led):
             print("  nothing")
     return 0 if act is not None and not bad else 1
@@ -660,6 +711,15 @@ def main():
         sys.exit(status())
     if a.loop is not None:
         return loop(a.loop)
+    try:
+        one_off(a)
+    except ScanError as e:
+        sys.exit(f"nothing done: {e}")
+    except LedgerError as e:
+        sys.exit(f"nothing done: {e}. Move {STATE} away to start without history.")
+
+
+def one_off(a):
     ctx = Ctx(dry=a.dry_run)
     what = "would be done" if a.dry_run else "done"
     if a.merge:
@@ -677,7 +737,7 @@ def main():
             return True
 
         with (contextlib.nullcontext() if a.dry_run else Locked()):
-            if act is not None and not os.path.isdir(act) and not a.dry_run:
+            if act is not None and not os.path.isdir(act) and not a.dry_run and app_still_quit(act):
                 private_dir(act)  # the signed-in account has no sidebar folder yet
             led = load_ledger(ctx)
             all_ = scopes() + ([act] if a.dry_run and act is not None and act not in scopes() else [])

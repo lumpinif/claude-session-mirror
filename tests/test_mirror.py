@@ -182,6 +182,10 @@ class Robustness(Base):
     def test_future_timestamp_does_not_freeze_the_session(self):
         self.put(self.B, "local_1", mt=time.time_ns() + 86400 * 10**9, title="future")
         self.round()
+        self.assertIsNone(self.get(self.C, "local_1"))  # first sight: wait, it may still be written
+        for k, (key, t) in list(self.m._future.items()):
+            self.m._future[k] = (key, t - 5 * 10**9)  # seen unchanged for a while
+        self.round()
         self.assertEqual(self.get(self.C, "local_1")["title"], "future")
 
     def test_in_place_change_with_restored_time_is_seen(self):
@@ -373,6 +377,65 @@ class GeminiTwo(Base):
         self.signin(self.A)
         self.round()
         self.assertIn("V2", self.conflicts())
+
+
+class RoundFive(Base):
+    def test_version_in_one_folder_only_is_not_treated_as_mirrored(self):
+        self.signin(self.B)
+        shutil.rmtree(self.C)
+        self.put(self.A, "local_1", mt=OLD, title="only in A")
+        self.assertEqual(self.round(), 0)  # B is signed in: no copy made
+        os.rename(self.A, self.A + "-away")  # A drops out of discovery for a while
+        self.put(self.B, "local_1", mt=OLD + 10**9, title="B replacement")
+        self.round()
+        os.rename(self.A + "-away", self.A)
+        self.round()
+        self.assertEqual(self.get(self.A, "local_1")["title"], "B replacement")
+        self.assertEqual(self.conflicts(), ["only in A"])
+
+    def test_damaged_backup_is_not_trusted(self):
+        ctx = self.m.Ctx(to_file=False)
+        p = self.m.save_conflict(ctx, "local_1.json", self.B, b"content", "d" * 64)
+        open(p, "w").close()  # truncated
+        import hashlib
+        q = self.m.save_conflict(ctx, "local_1.json", self.B, b"content", hashlib.sha256(b"content").hexdigest())
+        with open(q, "rb") as f:
+            self.assertEqual(f.read(), b"content")
+
+    def test_cleanup_leaves_other_kinds_in_session_folders(self):
+        for name in (".state-abcdefgh", ".conflict-abc12345"):
+            self.raw(self.B, name, "x", mt=OLD)
+        self.m.clean_temp([self.B])
+        self.assertEqual(sorted(os.listdir(self.B)), [".conflict-abc12345", ".state-abcdefgh"])
+
+    def test_unreadable_ledger_stops_one_off_runs(self):
+        os.makedirs(self.m.DATA, exist_ok=True)
+        with open(self.m.STATE, "w") as f:
+            f.write("{broken")
+        self.put(self.A, "local_1")
+        env = dict(os.environ, HOME=self.home)
+        r = subprocess.run(["/usr/bin/python3", SCRIPT], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIsNone(self.get(self.B, "local_1"))
+
+    def test_unlistable_account_folder_stops_one_off_runs(self):
+        parent = os.path.dirname(self.C)
+        self.put(self.A, "local_1")
+        os.chmod(parent, 0)
+        try:
+            env = dict(os.environ, HOME=self.home)
+            r = subprocess.run(["/usr/bin/python3", SCRIPT], capture_output=True, text=True, env=env)
+        finally:
+            os.chmod(parent, 0o700)
+        self.assertEqual(r.returncode, 1)
+        self.assertIsNone(self.get(self.B, "local_1"))
+
+    def test_absent_archive_flag_keeps_index_entry(self):
+        self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 1, "archived": ["local_1"]}))
+        self.raw(self.B, "local_1.json", json.dumps({"sessionId": "local_1", "cliSessionId": "x"}))
+        self.m.sync_idx(self.B, self.m.Ctx(to_file=False), lambda: True, quiet=False)
+        with open(os.path.join(self.B, "archived-sessions.idx")) as f:
+            self.assertEqual(json.load(f)["archived"], ["local_1"])
 
 
 class Switching(Base):
