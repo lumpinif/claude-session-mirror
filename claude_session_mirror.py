@@ -52,7 +52,7 @@ QUIET_NS = 2 * 10**9
 MAX_SIZE = 4 * 1024 * 1024  # a session file is a few KB
 SETTLE = 15
 LOG_MAX = 1024 * 1024
-KEEP_PER_SESSION = 3  # earlier versions kept per session, compressed
+KEEP_PER_SESSION = 10  # earlier versions kept per session, compressed
 
 
 class Ctx:
@@ -289,18 +289,21 @@ def keep_version(ctx, n, b, digest):
         have = sorted(x for x in os.listdir(folder) if re.match(r"^\d{6}-[0-9a-f]{12}\.json\.gz$", x))
     except FileNotFoundError:
         have = []
+    seq = int(have[-1][:6]) + 1 if have else 1
+    path = os.path.join(folder, f"{seq % 1000000:06d}-{digest[:12]}.json.gz")
+    if ctx.dry:
+        return path
     for x in have:
         if x[7:19] == digest[:12]:
             try:
                 with gzip.open(os.path.join(folder, x)) as f:
                     if hashlib.sha256(f.read()).hexdigest() == digest:
-                        return os.path.join(folder, x)  # already kept, intact
+                        if x != have[-1]:
+                            os.replace(os.path.join(folder, x), path)  # kept already: make it the newest
+                            return path
+                        return os.path.join(folder, x)
             except (OSError, EOFError, zlib.error):
                 pass
-    seq = int(have[-1][:6]) + 1 if have else 1
-    path = os.path.join(folder, f"{seq % 1000000:06d}-{digest[:12]}.json.gz")
-    if ctx.dry:
-        return path
     private_dir(KEPT)
     private_dir(folder)
     fd, tmp = tempfile.mkstemp(prefix=".kept-", dir=folder)
@@ -315,7 +318,7 @@ def keep_version(ctx, n, b, digest):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    for x in (have + [os.path.basename(path)])[:-KEEP_PER_SESSION]:
+    for x in sorted(set(have + [os.path.basename(path)]))[:-KEEP_PER_SESSION]:
         try:
             os.unlink(os.path.join(folder, x))
         except OSError:
@@ -441,7 +444,7 @@ def decide(ctx, n, ok, led):
     for d in fresh:
         if ok[d][2] not in contenders or ok[d][4] > ok[contenders[ok[d][2]]][4]:
             contenders[ok[d][2]] = d
-    if holders and any(seen(d) != latest for d in fresh):
+    if holders and any(seen(d) != latest for d in fresh) and not any(seen(d) == latest for d in fresh):
         # some change was made on top of an older copy: the last mirrored version competes too
         contenders[latest] = max(holders, key=lambda d: ok[d][4])
     src = max(contenders.values(), key=lambda d: ok[d][4])
@@ -589,7 +592,8 @@ class Locked:
 def clean_temp(folders):
     """Remove temp files this tool left behind when it was stopped mid-write (older than a minute):
     .mirror-* in the given session folders, .state-* in the data folder, .kept-* in replaced/."""
-    places = [(d, "mirror") for d in folders] + [(DATA, "state")]
+    act = active_scope()
+    places = [(d, "mirror") for d in folders if d != act] + [(DATA, "state")]
     try:
         places += [(os.path.join(KEPT, x), "kept") for x in os.listdir(KEPT)]
     except OSError:
@@ -681,6 +685,9 @@ def status():
         print(f"  {short(d):20} {len(names):5} sessions, {arch} archived{'  <- signed in' if d == act else ''}")
     if len(all_) < 2:
         print("only one account folder found: sign in to your other account and open the Code tab once")
+    if act is not None and act not in all_ and not bad:
+        print("the background job waits until the signed-in account has a sidebar folder (open the Code tab once)")
+        return 1
     if act is not None and not bad:
         print("a mirror round now would do:")
         _cache.clear()  # do not reuse reads made above without the settling check
@@ -709,9 +716,13 @@ def main():
                     help="one-off, with the Claude app quit: bring every folder, the signed-in one included, "
                          "up to date")
     ap.add_argument("--force", action="store_true", help="with --merge: run even if the Claude app seems to be running")
+    ap.add_argument("--restore", metavar="FILE",
+                    help="with the Claude app quit: put a kept version (a .json.gz in replaced/) back in every folder")
     ap.add_argument("--dry-run", action="store_true", help="say what would be done, write nothing")
     ap.add_argument("--loop", type=float, default=None, help="mirror every N seconds, N >= 1 (what the login item runs)")
     a = ap.parse_args()
+    if a.restore and (a.merge or a.status or a.loop is not None):
+        sys.exit("--restore cannot be combined with --merge, --status or --loop")
     if a.loop is not None and (a.dry_run or a.merge or a.status or a.loop < 1):
         sys.exit("--loop needs N >= 1 and cannot be combined with --dry-run, --merge or --status")
     if not os.path.isdir(SESS):
@@ -722,11 +733,71 @@ def main():
     if a.loop is not None:
         return loop(a.loop)
     try:
-        one_off(a)
+        restore(a) if a.restore else one_off(a)
     except ScanError as e:
         sys.exit(f"nothing done: {e}")
     except LedgerError as e:
         sys.exit(f"nothing done: {e}. Move {STATE} away to start without history.")
+
+
+def differing(folders):
+    """Sessions whose copies are not all the same (missing copies count as different)."""
+    _cache.clear()
+    seen = {}
+    for d in folders:
+        for n in session_names(d):
+            r = read_session(os.path.join(d, n), quiet=False)
+            seen.setdefault(n, {})[d] = r[2] if r[0] == "ok" else r[0]
+    return sorted(n for n, c in seen.items() if len(c) < len(folders) or len(set(c.values())) > 1)
+
+
+def restore(a):
+    """Put a kept version back in every folder, with the app quit."""
+    if app_running() and not a.force:
+        sys.exit("quit the Claude app first (⌘Q), then run --restore again")
+    try:
+        with gzip.open(a.restore) as f:
+            b = f.read(MAX_SIZE + 1)
+        data = json.loads(b, parse_constant=_no_constant)
+    except (OSError, EOFError, zlib.error, ValueError) as e:
+        sys.exit(f"nothing done: {a.restore} is not a kept version this tool can read ({e})")
+    sid = data.get("sessionId") if isinstance(data, dict) else None
+    if len(b) > MAX_SIZE or not isinstance(sid, str) or not NAME.match(sid + ".json"):
+        sys.exit(f"nothing done: {a.restore} is not a session file this tool understands")
+    n, digest = sid + ".json", hashlib.sha256(b).hexdigest()
+    ctx = Ctx(dry=a.dry_run)
+    with (contextlib.nullcontext() if a.dry_run else Locked()):
+        led = load_ledger(ctx)
+        all_ = scopes()
+        mt = time.time_ns()
+        for d in all_:
+            p = os.path.join(d, n)
+            r = read_session(p, quiet=False) if os.path.lexists(p) else None
+            if r is not None and r[0] != "ok":
+                print(f"skip {short(d)}: the file there is not a session file this tool understands")
+                ctx.problems += 1
+                continue
+            if r is not None and r[2] == digest:
+                continue
+            if a.dry_run:
+                print(f"would restore {n} in {short(d)}")
+                continue
+            if app_running() and not a.force:
+                sys.exit("the Claude app was opened; quit it and run --restore again")
+            if r is not None:
+                keep_version(ctx, n, r[1], r[2])
+            if write_atomic(p, b, mt, lambda: True, r[5] if r is not None else None, newer_only=False):
+                ctx.log(f"restore {n} in {short(d)}")
+                led["seen"][rel(d) + "/" + n] = digest
+            else:
+                print(f"skip {short(d)}: the file changed meanwhile")
+                ctx.problems += 1
+        if not a.dry_run:
+            led["latest"][n] = digest
+            save_ledger(led)
+    if ctx.problems:
+        sys.exit("not every folder could be restored; see the messages above")
+    print("done." + ("" if a.dry_run else " Open the Claude app."))
 
 
 def one_off(a):
@@ -750,12 +821,18 @@ def one_off(a):
             led = load_ledger(ctx)
             found = scopes()
             if act is not None and act not in found and not a.dry_run and app_still_quit(act):
+                if os.path.islink(os.path.dirname(act)) or os.path.lexists(act):
+                    sys.exit(f"nothing done: {short(act)} exists but is not a plain folder")
                 private_dir(act)  # the signed-in account has no sidebar folder yet
                 found = scopes()
             all_ = found + ([act] if a.dry_run and act is not None and act not in found else [])
             n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False, led=led)
             if not a.dry_run:
                 save_ledger(led)
+                differ = differing(all_)
+                if differ:
+                    print(f"{len(differ)} session(s) still differ between folders, e.g. {differ[0]}")
+                    ctx.problems += 1
         if reopened:
             sys.exit(f"the Claude app was opened during the merge; it stopped after {n} change(s). "
                      "Quit the app and run --merge again.")

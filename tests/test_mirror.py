@@ -410,7 +410,7 @@ class RoundFive(Base):
     def test_only_the_last_versions_per_session_are_kept(self):
         import hashlib
         ctx = self.m.Ctx(to_file=False)
-        for i in range(5):
+        for i in range(self.m.KEEP_PER_SESSION + 2):
             b = f"v{i}".encode()
             self.m.keep_version(ctx, "local_1.json", b, hashlib.sha256(b).hexdigest())
         self.assertEqual(len(os.listdir(os.path.join(self.m.KEPT, "local_1"))), self.m.KEEP_PER_SESSION)
@@ -473,6 +473,75 @@ class RoundFive(Base):
         self.m.sync_idx(self.B, self.m.Ctx(to_file=False), lambda: True, quiet=False)
         with open(os.path.join(self.B, "archived-sessions.idx")) as f:
             self.assertEqual(json.load(f)["archived"], ["local_1"])
+
+
+class RoundSeven(Base):
+    def run_cli(self, *args):
+        env = dict(os.environ, HOME=self.home)
+        return subprocess.run(["/usr/bin/python3", SCRIPT, *args], capture_output=True, text=True, env=env)
+
+    def test_restore_puts_a_kept_version_everywhere_and_it_stays(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="rename")
+        self.signin(self.B)
+        self.round()
+        self.signin(self.C)
+        self.round()
+        kept = os.path.join(self.m.KEPT, "local_1")
+        src = [f for f in sorted(os.listdir(kept))][-1]
+        r = self.run_cli("--restore", os.path.join(kept, src), "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for d in (self.A, self.B, self.C):
+            self.assertEqual(self.get(d, "local_1")["title"], "base")
+        self.led = self.m.load_ledger(self.m.Ctx(to_file=False))
+        self.signin(self.A)
+        self.round()
+        r = self.run_cli("--merge", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for d in (self.A, self.B, self.C):
+            self.assertEqual(self.get(d, "local_1")["title"], "base")
+        self.assertIn("rename", self.conflicts())
+
+    def test_broken_kept_file_restores_nothing(self):
+        self.put(self.A, "local_1", title="only copy")
+        bad = os.path.join(self.home, "bad.json.gz")
+        with open(bad, "wb") as f:
+            f.write(b"not gzip")
+        r = self.run_cli("--restore", bad, "--force")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.get(self.A, "local_1")["title"], "only copy")
+
+    def test_edit_on_latest_beats_unchanged_latest_after_clock_change(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD + 5 * 10**9, title="v1")
+        self.round()
+        self.put(self.B, "local_1", mt=OLD + 3 * 10**9, title="edit on v1")  # clock went back
+        self.put(self.C, "local_1", mt=OLD + 2 * 10**9, title="v0 edit")
+        self.led["seen"][self.m.rel(self.C) + "/local_1.json"] = "old"  # C had an older copy
+        self.signin(self.A)
+        self.round()
+        self.assertNotEqual(self.get(self.C, "local_1")["title"], "v1")
+
+    def test_merge_fails_when_folders_still_differ(self):
+        self.put(self.A, "local_1", mt=OLD, title="a")
+        self.put(self.B, "local_1", mt=OLD, title="b")  # same time: left alone
+        r = self.run_cli("--merge", "--force")
+        self.assertEqual(r.returncode, 1)
+
+    def test_keeping_a_version_again_makes_it_the_newest(self):
+        import hashlib
+        ctx = self.m.Ctx(to_file=False)
+        hs = []
+        for i in range(3):
+            b = f"v{i}".encode()
+            hs.append(hashlib.sha256(b).hexdigest())
+            self.m.keep_version(ctx, "local_1.json", b, hs[-1])
+        self.m.keep_version(ctx, "local_1.json", b"v0", hs[0])
+        names = sorted(os.listdir(os.path.join(self.m.KEPT, "local_1")))
+        self.assertEqual(names[-1][7:19], hs[0][:12])
+        self.assertEqual(len(names), 3)
 
 
 class Switching(Base):
