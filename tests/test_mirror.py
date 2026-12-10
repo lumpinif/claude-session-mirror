@@ -532,6 +532,55 @@ class RoundSeven(Base):
             self.assertEqual(self.get(d, "local_1")["title"], "base")
         self.assertIn("rename", self.conflicts())
 
+    def _kept_file(self, title):
+        import gzip
+        p = os.path.join(self.home, title + ".json.gz")
+        with gzip.open(p, "wb") as f:
+            f.write(json.dumps({"sessionId": "local_1", "cliSessionId": "c-local_1", "title": title,
+                                "isArchived": False}).encode())
+        return p
+
+    def test_restore_wins_over_a_pending_edit_and_touches_nothing_else(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.put(self.B, "local_1", mt=time.time_ns() + 3600 * 10**9, title="pending edit")
+        self.put(self.A, "local_2", title="unrelated A")
+        self.put(self.B, "local_2", mt=OLD + 10**9, title="unrelated B")
+        wanted = self._kept_file("wanted")
+        r = self.run_cli("--restore", wanted, "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for d in (self.A, self.B, self.C):
+            self.assertEqual(self.get(d, "local_1")["title"], "wanted")
+        self.assertEqual(self.get(self.A, "local_2")["title"], "unrelated A")
+        self.assertIsNone(self.get(self.C, "local_2"))
+        self.assertIn("pending edit", self.conflicts())
+        self.assertTrue(os.path.exists(wanted))
+
+    def test_failed_restore_can_be_retried_with_the_same_file(self):
+        import hashlib
+        self.put(self.A, "local_1", title="now")
+        self.put(self.B, "local_1", title="now")
+        ctx = self.m.Ctx(to_file=False)
+        for i in range(self.m.KEEP_PER_SESSION):
+            b = f"v{i}".encode()
+            self.m.keep_version(ctx, "local_1.json", b, hashlib.sha256(b).hexdigest())
+        folder = os.path.join(self.m.KEPT, "local_1")
+        oldest = os.path.join(folder, sorted(os.listdir(folder))[0])
+        import gzip, shutil
+        with gzip.open(oldest, "wb") as f:
+            f.write(json.dumps({"sessionId": "local_1", "cliSessionId": "c-local_1", "title": "oldest"}).encode())
+        os.chmod(self.B, 0o500)
+        try:
+            r = self.run_cli("--restore", oldest, "--force")
+        finally:
+            os.chmod(self.B, 0o700)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(os.path.exists(oldest))
+        r = self.run_cli("--restore", oldest, "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.get(self.B, "local_1")["title"], "oldest")
+
     def test_broken_kept_file_restores_nothing(self):
         self.put(self.A, "local_1", title="only copy")
         bad = os.path.join(self.home, "bad.json.gz")

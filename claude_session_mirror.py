@@ -174,6 +174,7 @@ def session_names(d):
 # ---------------------------------------------------------------- reading session files
 
 _cache = {}  # path -> (stat key, result)
+_protect = set()  # kept files that must not be pruned now (the one --restore is using)
 _future = {}  # path -> (stat key, first seen) for files dated in the future
 
 
@@ -259,7 +260,10 @@ def load_ledger(ctx):
         if (isinstance(led, dict) and led.get("v") == 1 and isinstance(led.get("seen"), dict)
                 and isinstance(led.get("latest"), dict)):
             led.pop("winners", None)  # from an earlier version of this tool
-            return led
+            hexd = re.compile(r"^[0-9a-f]{64}$")
+            if all(isinstance(k, str) and isinstance(v, str) and hexd.match(v)
+                   for t in (led["seen"], led["latest"]) for k, v in t.items()):
+                return led
         raise LedgerError("state.json has an unknown shape")
     except FileNotFoundError:
         return new_ledger()
@@ -300,7 +304,7 @@ def keep_version(ctx, n, b, digest):
             try:
                 with gzip.open(os.path.join(folder, x)) as f:
                     if hashlib.sha256(f.read()).hexdigest() == digest:
-                        if x != have[-1]:
+                        if x != have[-1] and os.path.join(folder, x) not in _protect:
                             os.replace(os.path.join(folder, x), path)  # kept already: make it the newest
                             return path
                         return os.path.join(folder, x)
@@ -321,7 +325,7 @@ def keep_version(ctx, n, b, digest):
         if os.path.exists(tmp):
             os.unlink(tmp)
     names = sorted(set(have + [os.path.basename(path)]), key=lambda x: int(x.split("-")[0]))
-    for x in names[:-KEEP_PER_SESSION]:
+    for x in [x for x in names if os.path.join(folder, x) not in _protect][:-KEEP_PER_SESSION]:
         try:
             os.unlink(os.path.join(folder, x))
         except OSError:
@@ -463,11 +467,12 @@ def decide(ctx, n, ok, led):
 
 # ---------------------------------------------------------------- one round
 
-def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, led=None):
+def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, led=None, only=None, force=None):
     """Bring every folder in `writable` to the chosen version of each session found in `readable`.
 
     If any folder cannot be listed, nothing is done this round. Every version that is replaced is
     kept first (see keep_version).
+    only: handle just this session name. force: folder whose copy wins, without asking the ledger.
     Returns the number of changes made (in a dry run: that would be made), index updates included."""
     led = copy.deepcopy(led) if (led is not None and ctx.dry) else (led if led is not None else new_ledger())
     listed = {}
@@ -482,6 +487,8 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
             ctx.problems += 1
             return 0
     names = sorted(set().union(*listed.values())) if listed else []
+    if only is not None:
+        names = [x for x in names if x == only]
     changes = 0
     seen_paths = set()
     for n in names:
@@ -510,7 +517,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                     ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
                     ctx.problems += 1
                 continue
-            src, ledger_mode = decide(ctx, n, ok, led)
+            src, ledger_mode = (force, True) if force in ok else decide(ctx, n, ok, led)
             if src is None:
                 continue
             _, b, digest, _, mt, _ = ok[src]
@@ -555,7 +562,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
             ctx.problems += 1
     for p in [p for p in _cache if p not in seen_paths]:
         del _cache[p]
-    if names:
+    if names and only is None:
         present = set(names)
         for n in [n for n in led["latest"] if n not in present]:
             del led["latest"][n]
@@ -729,7 +736,8 @@ def main():
         sys.exit("--loop needs N >= 1 and cannot be combined with --dry-run, --merge or --status")
     if not os.path.isdir(SESS):
         sys.exit(f"not found: {SESS} (is the Claude desktop app installed and signed in?)")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # let cleanup run when launchd stops the job
+    # let cleanup run when stopped; launchd stopping the loop is normal, a one-off run stopped is not done
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0 if a.loop is not None else 1))
     if a.status:
         sys.exit(status())
     if a.loop is not None:
@@ -754,9 +762,9 @@ def differing(folders):
 
 
 def restore(a):
-    """Put a kept version back in every folder, with the app quit. It goes through an ordinary merge
-    round as a clean change, so every rule of a round applies (what it replaces is kept, folders that
-    cannot be read stop it, the archive index is updated, the app is checked before every write)."""
+    """Put a kept version of one session back in every folder, with the app quit. Uses the ordinary
+    round for that one session only, with the chosen version as the winner: what it replaces is kept,
+    unreadable folders stop it, the archive index is updated, the app is checked before every write."""
     if app_running() and not a.force:
         sys.exit("quit the Claude app first (⌘Q), then run --restore again")
     try:
@@ -764,6 +772,7 @@ def restore(a):
             b = f.read(MAX_SIZE + 1)
     except (OSError, EOFError, zlib.error) as e:
         sys.exit(f"nothing done: {a.restore} is not a kept version this tool can read ({e})")
+    _protect.add(os.path.abspath(a.restore))
     ctx = Ctx(dry=a.dry_run)
     reopened = []
 
@@ -775,7 +784,7 @@ def restore(a):
             return False
         return True
 
-    with tempfile.TemporaryDirectory(prefix=TMP_PREFIX, dir=private_dir(DATA) or DATA) as stage:
+    with tempfile.TemporaryDirectory(prefix=TMP_PREFIX) as stage:
         try:
             n = json.loads(b)["sessionId"] + ".json"
         except (ValueError, KeyError, TypeError):
@@ -787,24 +796,21 @@ def restore(a):
             r = read_session(os.path.join(stage, n), quiet=False)
         if r[0] != "ok":
             sys.exit(f"nothing done: {a.restore} is not a session file this tool understands")
+        os.utime(os.path.join(stage, n), ns=(time.time_ns(),) * 2)
         with (contextlib.nullcontext() if a.dry_run else Locked()):
             led = load_ledger(ctx)
             all_ = scopes()
             if not all_:
                 sys.exit("nothing done: no account folders found")
-            if not a.dry_run:
-                keep_version(ctx, n, b, r[2])  # make sure the chosen version stays among the kept ones
-            # present it as a change made on top of the latest version, so it wins whatever its time
-            led["seen"][rel(stage) + "/" + n] = led["latest"].get(n, "none")
-            led["latest"].setdefault(n, "none")
-            os.utime(os.path.join(stage, n), ns=(time.time_ns(),) * 2)
-            changes = mirror_round(ctx, all_, all_ + [stage], app_still_quit, quiet=False, led=led)
+            changes = mirror_round(ctx, all_, all_ + [stage], app_still_quit, quiet=False, led=led,
+                                   only=n, force=stage)
             led["seen"].pop(rel(stage) + "/" + n, None)
             if not a.dry_run:
                 save_ledger(led)
-                differ = [x for x in differing(all_) if x == n]
-                if differ:
-                    print(f"{n} still differs between folders")
+                _cache.clear()
+                wrong = [short(d) for d in all_ if read_session(os.path.join(d, n), quiet=False)[2:3] != (r[2],)]
+                if wrong:
+                    print(f"{n} does not hold the chosen version in: {', '.join(wrong)}")
                     ctx.problems += 1
     if reopened:
         sys.exit("the Claude app was opened during the restore; quit it and run --restore again")
@@ -839,6 +845,8 @@ def one_off(a):
                 private_dir(act)  # the signed-in account has no sidebar folder yet
                 found = scopes()
             all_ = found + ([act] if a.dry_run and act is not None and act not in found else [])
+            if not all_:
+                sys.exit("nothing done: no account folders found")
             n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False, led=led)
             if not a.dry_run:
                 save_ledger(led)
