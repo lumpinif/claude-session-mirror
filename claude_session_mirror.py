@@ -12,36 +12,45 @@ lives in ~/.claude/projects/, which all accounts on the Mac share.
 
 Rules of a mirror round:
 
-- For every session, the newest valid copy in any folder wins (newest = latest modification time).
 - Only folders the app is NOT using are written: every folder except the signed-in one (taken from two
-  fields of the app's config.json). The signed-in folder is never written while the mirror runs, so the
-  mirror and the app do not write the same folder. The signed-in account gets the other accounts' changes
-  while it is signed out, and shows them the next time you switch to it.
-- A file is copied only if it is valid session JSON and has not changed for 2 seconds. The bytes
-  written are the bytes that were checked; writes are atomic and keep the source's modification time.
-- Equal times with different content are a conflict: logged once, both left alone.
-- After the signed-in account changes, nothing is written for SETTLE seconds. Before each write the
-  signed-in account is checked again.
-- archived-sessions.idx in each written folder is kept in line with its session files.
-- Deletions are not mirrored. Archive a session to remove it everywhere.
-- Only local_*.json and archived-sessions.idx are written. Nothing else from config.json is used,
-  printed or stored. No credential store is accessed.
+  fields of the app's config.json). The signed-in account gets the others' changes while it is signed
+  out, and shows them the next time you switch to it.
+- A ledger remembers, for each folder, which version of each session it last had, and which version
+  was last mirrored. A change made on top of the last mirrored version wins. A change made on top of
+  an older copy (for example in an account that had not received the latest version yet) is a
+  conflict: the newest one by modification time wins, and every other version is saved to
+  conflicts/ in the data folder. Nothing is overwritten without a copy, except a previous mirrored
+  version. Without history (first run), the newest copy by modification time wins.
+- A file is used only if it is a regular file with valid session JSON that has not changed for 2 s.
+  The bytes written are the bytes that were checked; writes are atomic and keep the source's
+  modification time. Right before each write the target file and the signed-in account are checked
+  again.
+- After the signed-in account changes, nothing is written for SETTLE seconds.
+- archived-sessions.idx in each written folder is updated for the sessions that could be read.
+- Deletions are not mirrored: a deleted session comes back from the other accounts. Archive instead.
+- Only local_*.json and archived-sessions.idx are written in the app's folders. Nothing else from
+  config.json is used, printed or stored. No credential store is accessed.
 
 --merge (with the app quit) writes every folder, the signed-in one included, once.
 """
-import argparse, datetime, hashlib, json, os, re, stat, subprocess, sys, tempfile, time
+import argparse, contextlib, copy, datetime, fcntl, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 APP = os.path.join(HOME, "Library", "Application Support", "Claude")
 SESS = os.path.join(APP, "claude-code-sessions")
 DATA = os.path.join(HOME, "Library", "Application Support", "claude-session-mirror")
 LOG = os.path.join(DATA, "mirror.log")
+STATE = os.path.join(DATA, "state.json")
+LOCK = os.path.join(DATA, "lock")
+CONFLICTS = os.path.join(DATA, "conflicts")
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 NAME = re.compile(r"^local_[A-Za-z0-9_-]+\.json$")
 QUIET_NS = 2 * 10**9
 MAX_SIZE = 4 * 1024 * 1024  # a session file is a few KB
 SETTLE = 15
+LOG_MAX = 1024 * 1024
+KEEP_CONFLICTS_DAYS = 30
 
 
 class Ctx:
@@ -57,11 +66,29 @@ class Ctx:
         line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}" + (" (dry run)" if self.dry else "")
         print(line, flush=True)
         if self.to_file and not self.dry:
-            os.makedirs(DATA, mode=0o700, exist_ok=True)
-            fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "a") as f:
-                f.write(line + "\n")
+            try:
+                private_dir(DATA)
+                if os.path.exists(LOG) and os.path.getsize(LOG) > LOG_MAX:
+                    os.replace(LOG, LOG + ".1")
+                fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "a") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass  # logging must never stop the mirror
+
+
+def private_dir(d):
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+
+
+def short(p):
+    return "/".join(x[:8] for x in os.path.relpath(p, SESS).split(os.sep))
+
+
+def rel(p):
+    return os.path.relpath(p, SESS)
 
 
 # ---------------------------------------------------------------- folders and accounts
@@ -75,7 +102,11 @@ def scopes():
         ap = os.path.join(SESS, acct)
         if not UUID.match(acct) or os.path.islink(ap) or not os.path.isdir(ap):
             continue
-        for org in sorted(os.listdir(ap)):
+        try:
+            orgs = sorted(os.listdir(ap))
+        except OSError:
+            continue
+        for org in orgs:
             p = os.path.join(ap, org)
             if UUID.match(org) and not os.path.islink(p) and os.path.isdir(p):
                 out.append(p)
@@ -83,7 +114,7 @@ def scopes():
 
 
 def active_scope():
-    """The folder of the signed-in account, or None if it cannot be told."""
+    """The folder of the signed-in account (it may not exist yet), or None if it cannot be told."""
     try:
         with open(os.path.join(APP, "config.json")) as f:
             cfg = json.load(f)
@@ -99,15 +130,13 @@ def active_scope():
 
 
 def app_running():
+    """True if a Claude desktop app of this user is running (or if that cannot be told)."""
     try:
-        out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, check=True).stdout
+        out = subprocess.run(["ps", "-xww", "-o", "comm="], capture_output=True, text=True, check=True,
+                             stdin=subprocess.DEVNULL).stdout
     except Exception:
-        return True  # cannot tell: assume it is running
+        return True
     return any(l.strip().endswith(".app/Contents/MacOS/Claude") for l in out.splitlines())
-
-
-def short(p):
-    return "/".join(x[:8] for x in os.path.relpath(p, SESS).split(os.sep))
 
 
 class ScanError(Exception):
@@ -182,21 +211,79 @@ def read_session(path, quiet=True):
     return r
 
 
-def mtime_ns(path):
+# ---------------------------------------------------------------- the ledger
+
+def new_ledger():
+    return {"v": 1, "seen": {}, "latest": {}}
+
+
+def load_ledger(ctx):
     try:
-        return os.lstat(path).st_mtime_ns
+        with open(STATE) as f:
+            led = json.load(f)
+        if (isinstance(led, dict) and led.get("v") == 1 and isinstance(led.get("seen"), dict)
+                and isinstance(led.get("latest"), dict)):
+            return led
+        ctx.log("state.json has an unknown shape; starting without history")
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        ctx.log("state.json unreadable; starting without history")
+    return new_ledger()
+
+
+def save_ledger(led):
+    private_dir(DATA)
+    fd, tmp = tempfile.mkstemp(prefix=".state-", dir=DATA)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(led, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, STATE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def save_conflict(ctx, n, d, b, digest):
+    """Keep a version that lost a conflict. Returns the path it was saved to."""
+    day = datetime.date.today().strftime("%Y%m%d")
+    folder = os.path.join(CONFLICTS, day)
+    path = os.path.join(folder, f"{n[:-5]}.{short(d).replace('/', '-')}.{digest[:12]}.json")
+    if ctx.dry:
+        return path
+    private_dir(CONFLICTS)
+    private_dir(folder)
+    if not os.path.exists(path):
+        fd, tmp = tempfile.mkstemp(prefix=".conflict-", dir=folder)
+        with os.fdopen(fd, "wb") as f:
+            f.write(b)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    return path
+
+
+def prune_conflicts():
+    cutoff = (datetime.date.today() - datetime.timedelta(days=KEEP_CONFLICTS_DAYS)).strftime("%Y%m%d")
+    try:
+        days = os.listdir(CONFLICTS)
     except OSError:
-        return None
+        return
+    for day in days:
+        if re.match(r"^\d{8}$", day) and day < cutoff:
+            shutil.rmtree(os.path.join(CONFLICTS, day), ignore_errors=True)
 
 
 # ---------------------------------------------------------------- writing
 
-def write_atomic(dst, b, mt_ns, allowed, expect=None):
-    """Write bytes to dst unless, at the last moment, dst is newer than mt_ns, dst is no longer the
-    file that was checked (expect = its stat key, or None for "no file"), or writing is no longer
-    allowed. Returns True if written.
+def write_atomic(dst, b, mt_ns, allowed, expect=None, newer_only=True):
+    """Write bytes to dst, keeping modification time mt_ns. Refused (returns False) if, at the last
+    moment, dst is no longer the file that was checked (expect = its stat key, None for "no file"),
+    writing is no longer allowed, or (with newer_only) dst is as new as mt_ns or newer.
 
-    A save by another program in the instant between that last check and the rename is not detected;
+    A save by another program in the instant between that last check and the rename is not detected:
     the rename is atomic, but there is no lock the app would honour."""
     fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=os.path.dirname(dst))
     try:
@@ -211,7 +298,7 @@ def write_atomic(dst, b, mt_ns, allowed, expect=None):
             now = _key(st)
         except FileNotFoundError:
             st, now = None, None
-        if st is not None and st.st_mtime_ns >= mt_ns:
+        if newer_only and st is not None and st.st_mtime_ns >= mt_ns:
             return False
         if now != expect or not allowed():
             return False
@@ -263,6 +350,8 @@ def sync_idx(d, ctx, allowed, quiet=True):
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(idx, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         try:
             unchanged = _key(os.lstat(idx_path)) == _key(st0)
@@ -276,12 +365,53 @@ def sync_idx(d, ctx, allowed, quiet=True):
     return True
 
 
+# ---------------------------------------------------------------- deciding one session
+
+def decide(ctx, n, ok, led):
+    """Pick the version of session n to mirror. ok: folder -> ("ok", bytes, digest, archived, mtime).
+
+    Returns (source folder, ledger_mode) or (None, _) to leave the session alone this round.
+    Saves every losing version of a conflict to conflicts/."""
+    latest = led["latest"].get(n)
+    seen = lambda d: led["seen"].get(rel(d) + "/" + n)
+    holders = [d for d in ok if ok[d][2] == latest]
+    fresh = [d for d in ok if ok[d][2] != seen(d) and ok[d][2] != latest]  # changed, and not just caught up
+    if latest is None or (not holders and not fresh):
+        # no history: the newest copy wins
+        src = max(ok, key=lambda d: ok[d][4])
+        if any(r[4] == ok[src][4] and r[2] != ok[src][2] for r in ok.values()):
+            ctx.log(f"conflict {n}: copies differ with the same time; left alone", once_key=("tie", n, ok[src][4]))
+            return None, False
+        return src, False
+    if not fresh:
+        return max(holders, key=lambda d: ok[d][4]), True
+    contenders = {}  # digest -> folder with the newest copy of it
+    for d in fresh:
+        if ok[d][2] not in contenders or ok[d][4] > ok[contenders[ok[d][2]]][4]:
+            contenders[ok[d][2]] = d
+    if holders and any(seen(d) != latest for d in fresh):
+        # some change was made on top of an older copy: the last mirrored version competes too
+        contenders[latest] = max(holders, key=lambda d: ok[d][4])
+    src = max(contenders.values(), key=lambda d: ok[d][4])
+    if len(contenders) > 1:
+        if any(ok[d][4] == ok[src][4] for d in contenders.values() if d != src):
+            ctx.log(f"conflict {n}: versions differ with the same time; left alone", once_key=("tie", n, ok[src][4]))
+            return None, True
+        for d in contenders.values():
+            if d != src:
+                p = save_conflict(ctx, n, d, ok[d][1], ok[d][2])
+                ctx.log(f"conflict {n}: kept the newer version from {short(src)}; "
+                        f"the version from {short(d)} is saved in {os.path.relpath(p, DATA)}")
+    return src, True
+
+
 # ---------------------------------------------------------------- one round
 
-def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
-    """Bring every folder in `writable` up to the newest valid copy of each session found in `readable`.
+def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, led=None):
+    """Bring every folder in `writable` to the chosen version of each session found in `readable`.
 
     Returns the number of session files written (in a dry run: that would be written)."""
+    led = copy.deepcopy(led) if (led is not None and ctx.dry) else (led if led is not None else new_ledger())
     listed = {}
     for d in readable:
         try:
@@ -292,7 +422,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
     writable = [d for d in writable if d in listed]
     names = sorted(set().union(*listed.values())) if listed else []
     written = 0
-    seen = set()
+    seen_paths = set()
     for n in names:
         try:
             copies, waiting = {}, False
@@ -300,7 +430,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
                 if n not in listed[d]:
                     continue
                 p = os.path.join(d, n)
-                seen.add(p)
+                seen_paths.add(p)
                 copies[d] = read_session(p, quiet=quiet)
                 if copies[d][0] == "error":
                     ctx.log(f"cannot read {n} in {short(d)}; that session waits", once_key=("rerr", d, n))
@@ -313,24 +443,22 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
                 if any(r[0] == "invalid" for r in copies.values()):
                     ctx.log(f"skip {n}: no copy is a session file this tool understands", once_key=("bad", n))
                 continue
-            src = max(ok, key=lambda d: ok[d][4])
-            _, b, digest, _, mt = ok[src]
-            rivals = [d for d, r in ok.items() if r[4] == mt and r[2] != digest]
-            if rivals:
-                ctx.log(f"conflict {n}: {short(src)} and {short(rivals[0])} differ with the same time; left alone",
-                        once_key=("conflict", n, mt))
+            src, ledger_mode = decide(ctx, n, ok, led)
+            if src is None:
                 continue
+            _, b, digest, _, mt = ok[src]
             if mt > time.time_ns() + QUIET_NS:
-                ctx.log(f"note {n}: newest copy is dated in the future", once_key=("future", n, mt))
+                ctx.log(f"note {n}: the chosen copy is dated in the future", once_key=("future", n, mt))
+            now_in = {d: ok[d][2] for d in ok}
             for t in writable:
-                if t == src:
-                    continue
                 r = copies.get(t)
                 if r is not None and r[0] != "ok":
                     ctx.log(f"skip {n} in {short(t)}: existing file is not a session file this tool understands",
                             once_key=("badtarget", t, n))
                     continue
-                if r is not None and r[4] >= mt:
+                if r is not None and r[2] == digest:
+                    continue
+                if not ledger_mode and r is not None and r[4] >= mt:
                     continue
                 if not allowed(t):
                     continue
@@ -340,17 +468,27 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True):
                 except FileNotFoundError:
                     expect = None
                 try:
-                    done = ctx.dry or write_atomic(tp, b, mt, lambda: allowed(t), expect)
+                    done = ctx.dry or write_atomic(tp, b, mt, lambda: allowed(t), expect, newer_only=not ledger_mode)
                 except OSError as e:
                     ctx.log(f"cannot write {n} to {short(t)}: {e.strerror}", once_key=("werr", t, n))
                     continue
                 if done:
                     ctx.log(f"{'update' if r is not None else 'add'} {n} {short(src)} -> {short(t)}")
                     written += 1
+                    now_in[t] = digest
+            led["latest"][n] = digest
+            for d, h in now_in.items():
+                led["seen"][rel(d) + "/" + n] = h
         except Exception as e:  # one bad session must not stop the others
             ctx.log(f"error on {n}: {e!r}", once_key=("nerr", n, repr(e)))
-    for p in [p for p in _cache if p not in seen]:
+    for p in [p for p in _cache if p not in seen_paths]:
         del _cache[p]
+    if len(listed) == len(readable) and names:
+        present = set(names)
+        for n in [n for n in led["latest"] if n not in present]:
+            del led["latest"][n]
+        for k in [k for k in led["seen"] if k.rsplit("/", 1)[-1] not in present]:
+            del led["seen"][k]
     for t in writable:
         if allowed(t):
             try:
@@ -367,11 +505,40 @@ def others_allowed(act):
     return lambda d: d != act and active_scope() == act
 
 
+class Locked:
+    """One mirror at a time: the login item's rounds, --merge and one-off runs take turns."""
+
+    def __enter__(self):
+        private_dir(DATA)
+        self.fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def clean_temp(folders):
+    """Remove temp files a stopped mirror left behind (older than a minute)."""
+    for d in folders + [DATA]:
+        try:
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if n.startswith((".mirror-", ".state-")) and time.time() - os.lstat(p).st_mtime > 60:
+                    os.unlink(p)
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------- modes
 
 def loop(interval):
     ctx = Ctx()
     ctx.log(f"loop start, every {interval:g}s")
+    led = load_ledger(ctx)
+    clean_temp(scopes())
+    prune_conflicts()
     last, since = object(), time.monotonic()
     while True:
         started = time.monotonic()
@@ -380,9 +547,14 @@ def loop(interval):
             if act != last:
                 ctx.log(f"signed-in account: {short(act) if act else 'unknown'}")
                 last, since = act, time.monotonic()
-            all_ = scopes()
-            if act in all_ and time.monotonic() - since >= SETTLE:
-                mirror_round(ctx, [d for d in all_ if d != act], all_, others_allowed(act))
+            if act and time.monotonic() - since >= SETTLE:
+                all_ = scopes()
+                with Locked():
+                    led = load_ledger(ctx) if os.path.exists(STATE) else led  # --merge may have run
+                    before = json.dumps(led, sort_keys=True)
+                    mirror_round(ctx, [d for d in all_ if d != act], all_, others_allowed(act), led=led)
+                    if json.dumps(led, sort_keys=True) != before:
+                        save_ledger(led)
         except Exception as e:
             ctx.log(f"error: {e!r}", once_key=("err", repr(e)))
         time.sleep(max(0.5, interval - (time.monotonic() - started)))
@@ -391,11 +563,17 @@ def loop(interval):
 def status():
     act = active_scope()
     all_ = scopes()
-    known = act in all_
-    print(f"signed-in account: {short(act) if known else 'unknown'}")
+    if act is None:
+        print("signed-in account: unknown (open the Claude app and sign in once)")
+    else:
+        print(f"signed-in account: {short(act)}" + ("" if act in all_ else " (no Code sidebar folder yet)"))
     print(f"Claude app running: {'yes' if app_running() else 'no'}")
     for d in all_:
-        names = session_names(d)
+        try:
+            names = session_names(d)
+        except ScanError as e:
+            print(f"  {short(d):20} {e}")
+            continue
         arch = 0
         for n in names:
             r = read_session(os.path.join(d, n), quiet=False)
@@ -403,12 +581,13 @@ def status():
                 arch += 1
         print(f"  {short(d):20} {len(names):5} sessions, {arch} archived{'  <- signed in' if d == act else ''}")
     if len(all_) < 2:
-        print("only one account folder found: sign in to your other account once so the app creates its folder")
-    if known:
+        print("only one account folder found: sign in to your other account and open the Code tab once")
+    if act is not None:
         print("a mirror round now would write:")
-        if not mirror_round(Ctx(dry=True, to_file=False), [d for d in all_ if d != act], all_):
+        led = load_ledger(Ctx(to_file=False))
+        if not mirror_round(Ctx(dry=True, to_file=False), [d for d in all_ if d != act], all_, led=led):
             print("  nothing")
-    return 0 if known else 1
+    return 0 if act is not None else 1
 
 
 def main():
@@ -416,7 +595,7 @@ def main():
     ap.add_argument("--status", action="store_true", help="show accounts and what a round would write (writes nothing)")
     ap.add_argument("--merge", action="store_true",
                     help="one-off, with the Claude app quit: bring every folder, the signed-in one included, "
-                         "up to the newest copy of every session")
+                         "up to date")
     ap.add_argument("--force", action="store_true", help="with --merge: run even if the Claude app seems to be running")
     ap.add_argument("--dry-run", action="store_true", help="say what would be written, write nothing")
     ap.add_argument("--loop", type=float, default=None, help="mirror every N seconds, N >= 1 (what the login item runs)")
@@ -425,31 +604,44 @@ def main():
         sys.exit("--loop needs N >= 1 and cannot be combined with --dry-run, --merge or --status")
     if not os.path.isdir(SESS):
         sys.exit(f"not found: {SESS} (is the Claude desktop app installed and signed in?)")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # let cleanup run when launchd stops the job
     if a.status:
         sys.exit(status())
     if a.loop is not None:
         return loop(a.loop)
     ctx = Ctx(dry=a.dry_run)
-    all_ = scopes()
     if a.merge:
         if app_running() and not a.force:
             sys.exit("quit the Claude app first (⌘Q), then run --merge again")
-        state = {"t": 0.0, "quit": True}
+        act = active_scope()
+        if act is not None and not os.path.isdir(act) and not a.dry_run:
+            private_dir(act)  # the signed-in account has no sidebar folder yet
+        quit_state = {"t": 0.0, "quit": True}
 
         def app_still_quit(d):  # look again at most twice a second
-            if not a.force and time.monotonic() - state["t"] > 0.5:
-                state.update(t=time.monotonic(), quit=state["quit"] and not app_running())
-            return a.force or state["quit"]
+            if not a.force and time.monotonic() - quit_state["t"] > 0.5:
+                quit_state.update(t=time.monotonic(), quit=quit_state["quit"] and not app_running())
+            return a.force or quit_state["quit"]
 
-        n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False)
+        with (contextlib.nullcontext() if a.dry_run else Locked()):
+            led = load_ledger(ctx)
+            all_ = scopes()
+            n = mirror_round(ctx, all_, all_, app_still_quit, quiet=False, led=led)
+            if not a.dry_run:
+                save_ledger(led)
         if not app_still_quit(None) or not (a.force or not app_running()):
             sys.exit(f"the Claude app was opened during the merge; {n} file(s) written. Quit it and run --merge again.")
         print(f"{n} file(s) {'would be ' if a.dry_run else ''}written." + ("" if a.dry_run else " Open the Claude app."))
         return
     act = active_scope()
-    if act not in all_:
+    if act is None:
         sys.exit("cannot tell which account is signed in (open the Claude app and sign in once)")
-    n = mirror_round(ctx, [d for d in all_ if d != act], all_, others_allowed(act))
+    with (contextlib.nullcontext() if a.dry_run else Locked()):
+        led = load_ledger(ctx)
+        all_ = scopes()
+        n = mirror_round(ctx, [d for d in all_ if d != act], all_, others_allowed(act), led=led)
+        if not a.dry_run:
+            save_ledger(led)
     print(f"{n} file(s) {'would be ' if a.dry_run else ''}written.")
 
 

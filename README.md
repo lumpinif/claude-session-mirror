@@ -17,7 +17,7 @@ The Claude desktop app keeps a separate Code sidebar for each account. Sign in w
 
 What it does **not** do:
 
-- **It does not mirror deletions.** A session you delete in one account stays in the others. To remove a session everywhere, archive it. (Mirroring deletions safely is hard: an account that was signed out cannot tell "deleted" from "not seen yet", and a wrong guess loses data.)
+- **It does not mirror deletions.** A session you delete in one account stays in the others, and the next time that account is signed out it is copied back. To remove a session everywhere, archive it. (Mirroring deletions safely is hard: an account that was signed out cannot tell "deleted" from "not seen yet", and a wrong guess loses data.)
 - It does not sign you in or switch accounts. It does not read or write credentials, tokens or cookies.
 - It does not start, quit or open the Claude app.
 - It does not share per-account settings: plugins, connectors, scheduled tasks and the sidebar's own layout stay separate.
@@ -34,13 +34,14 @@ The conversation itself is in `~/.claude/projects/`, which all accounts on the M
 
 The script copies those files between the account folders:
 
-1. **Newest copy wins.** Every 5 seconds the script looks at each session in every account folder and takes the copy with the latest modification time.
+1. **The latest change wins, and nothing is lost silently.** Every 5 seconds the script looks at each session in every account folder. A small ledger remembers which version each folder last had and which version was last mirrored. A change made on top of the last mirrored version is copied to the other accounts. A change made on top of an older copy (say you switched accounts before your last edit had been copied, and kept working) is a conflict: the newer one wins, and the other version is saved to `conflicts/` in the data folder. On the very first run there is no history yet, so the copy with the latest modification time wins.
 2. **Never write where the app is working.** It writes only to the folders of accounts that are signed out. The folder of the signed-in account is never written while the mirror runs, so the script and the app do not write the same folder. Right before each write it checks again that the account is still signed out and the file is still the one it looked at. A save that lands in the same instant as an account switch is the one case it cannot rule out: there is no lock the app would honour. Which account is signed in comes from two fields of the app's `config.json` (`lastKnownAccountUuid`, `lastActiveOrgUuid`); nothing else from that file is used.
-3. **Never overwrite newer.** A newer file is never replaced. If two copies have the same time but different content, the script logs a conflict and leaves both alone. A file it does not recognise as a session is never overwritten.
+3. **Careful overwrites.** The only version replaced without a copy in `conflicts/` is the one that was mirrored before. If two versions have exactly the same time, the script logs it and leaves both alone. A file it does not recognise as a session is never overwritten.
 4. **Only finished, valid files.** A file is copied only when it is valid session JSON, has not changed for 2 seconds, and did not change while it was read. The bytes written are the bytes that were checked. Writes are atomic (temp file, then rename).
 5. **Account switches.** After the signed-in account changes, the script waits 15 seconds, and it checks the signed-in account again right before every write.
 6. **Archive.** The archived flag is in the session file, so archiving follows. The script also updates each written folder's `archived-sessions.idx` for the sessions it can read, and only if the index did not change while it worked. Entries it cannot check are left as they are.
 7. **One bad file does not stop the rest.** Files that are not regular files, links, unreadable files and files that are not sessions are skipped and logged once.
+8. **One at a time.** The background job, `--merge` and one-off runs take turns through a lock file.
 
 It writes only `local_*.json` and `archived-sessions.idx`. Other files in those folders (scheduled tasks, plugin state, backlog) are not touched.
 
@@ -69,15 +70,15 @@ cd ~/claude-session-mirror
 /usr/bin/python3 claude_session_mirror.py --merge
 ```
 
-Open the app. Your other accounts' sessions are now in the sidebar.
+Open the app. Your other accounts' sessions should now be in the sidebar.
 
-**4. Install the background job.** It starts at login and keeps running. It never starts the Claude app.
+**4. Install the background job.** It starts at login and keeps running. It never starts the Claude app. It runs its own copy of the script from the data folder, so the cloned folder can live anywhere.
 
 ```sh
 ./install.sh
 ```
 
-If you move the folder later, run `./install.sh` again.
+After you update the clone (`git pull`), run `./install.sh` again.
 
 **Check on it:**
 
@@ -94,7 +95,7 @@ tail ~/Library/Application\ Support/claude-session-mirror/mirror.log
 
 Session files stay as they are. To go back fully, quit the app and restore the backup from step 1.
 
-**When you add another account:** sign in to it once, quit the app, run `--merge`, open the app.
+**When you add another account:** sign in to it, open the Code tab once, quit the app, run `--merge`, open the app.
 
 ## Good to know
 
@@ -102,10 +103,11 @@ Session files stay as they are. To go back fully, quit the app and restore the b
 - **Model per session.** On our Mac, a session sometimes came back with a different model in another account, because accounts can have different models available. Check the model picker before you continue.
 - **Connectors.** On our Mac, the app relinked a session's connectors to the account that opened it. Connectors you have not authorized in that account are not available there.
 - **Every account folder gets every session.** That includes other organizations of the same account. The whole session file is copied, title and folder path included.
-- **Edits in the last seconds before a switch.** The account you switch to shows the other account's latest edits only after the next switch. If you change the same session in both accounts in between, the later change wins.
-- **Clock.** "Newest" means the latest file modification time. If your Mac's clock jumps, the wrong copy can win.
+- **Edits in the last seconds before a switch.** The account you switch to shows the other account's latest edits only after the next switch. If you change the same session in it meanwhile, your change there wins and the other version goes to `conflicts/`. Saved conflicts are kept for 30 days.
+- **Clock.** The ledger decides by what changed, not by time. Time decides only on the first run and between two conflicting versions, so a clock jump can pick the wrong one of those two (the other is still saved).
 - **Earlier thinking stays with its organization.** When you continue a session in another account, the app shows a notice that Claude can't use the thinking written under the other organization. The conversation itself is all there; only the model's hidden reasoning from earlier turns is left out, and it is back when you continue in the original account. The first replies may be slower and use more tokens.
 - **Your data goes where you continue.** Continuing a session in another account sends its conversation to that account's organization. Keep that in mind with work and personal accounts.
+- **Python.** `/usr/bin/python3` is Apple's. On a Mac without the Command Line Tools, macOS offers to install them the first time it runs.
 - **Your terms still apply.** This only copies your own local files. How you use your accounts is governed by Anthropic's terms.
 
 ## Tests
@@ -123,7 +125,7 @@ Every test runs in a temporary fake home folder. Nothing touches your real data.
 | `claude_session_mirror.py` | The mirror. `--status`, `--merge`, `--dry-run`, `--loop N` |
 | `install.sh` / `uninstall.sh` | Add or remove the login item (`~/Library/LaunchAgents/local.claude-session-mirror.plist`) |
 | `tests/` | Tests, run against fake folders |
-| `~/Library/Application Support/claude-session-mirror/` | Log (`mirror.log`, readable only by you). Created on first real run |
+| `~/Library/Application Support/claude-session-mirror/` | The job's copy of the script, `mirror.log`, the ledger `state.json`, saved `conflicts/`. Readable only by you |
 
 ## License
 

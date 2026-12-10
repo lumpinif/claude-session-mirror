@@ -23,6 +23,7 @@ class Base(unittest.TestCase):
         self.app = os.path.join(self.home, "Library", "Application Support", "Claude")
         self.A, self.B, self.C = self.scope(), self.scope(), self.scope()
         self.signin(self.A)
+        self.led = self.m.new_ledger()
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -64,7 +65,15 @@ class Base(unittest.TestCase):
         act = self.m.active_scope()
         all_ = self.m.scopes()
         ctx = self.m.Ctx(dry=dry, to_file=False)
-        return self.m.mirror_round(ctx, [d for d in all_ if d != act], all_, self.m.others_allowed(act))
+        return self.m.mirror_round(ctx, [d for d in all_ if d != act], all_, self.m.others_allowed(act), led=self.led)
+
+    def conflicts(self):
+        out = []
+        for root, _, files in os.walk(self.m.CONFLICTS):
+            for f in files:
+                with open(os.path.join(root, f)) as fh:
+                    out.append(json.load(fh)["title"])
+        return sorted(out)
 
 
 class Copying(Base):
@@ -204,6 +213,64 @@ class Robustness(Base):
         self.assertFalse(ok)
         with open(tp) as f:
             self.assertEqual(f.read(), "something else")
+
+
+class Ledger(Base):
+    def test_edit_on_a_stale_copy_keeps_the_other_version(self):
+        # A, B, C in sync. A renames; the user switches to B before B received it, and works there.
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="before")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="A rename")
+        self.signin(self.B)
+        self.round()
+        self.assertEqual(self.get(self.C, "local_1")["title"], "A rename")
+        self.put(self.B, "local_1", mt=OLD + 2 * 10**9, title="B edit on old copy")
+        self.round()
+        self.assertEqual(self.get(self.A, "local_1")["title"], "B edit on old copy")
+        self.assertEqual(self.conflicts(), ["A rename"])  # nothing lost silently
+
+    def test_clean_change_wins_even_with_an_older_clock(self):
+        self.put(self.A, "local_1", mt=OLD, title="v1")
+        self.put(self.B, "local_1", mt=OLD, title="v1")
+        self.put(self.C, "local_1", mt=OLD, title="v1")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD - 3600 * 10**9, title="v2")  # clock went back
+        self.round()
+        self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
+        self.assertEqual(self.conflicts(), [])
+
+    def test_two_changes_since_sync_newest_wins_other_saved(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="base")
+        self.round()
+        self.put(self.B, "local_1", mt=OLD + 10**9, title="from B")
+        self.put(self.C, "local_1", mt=OLD + 2 * 10**9, title="from C")
+        self.round()
+        self.assertEqual(self.get(self.B, "local_1")["title"], "from C")
+        self.assertEqual(self.conflicts(), ["from B"])
+
+    def test_catching_up_is_not_a_conflict(self):
+        self.put(self.A, "local_1", mt=OLD, title="v1")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="v2")
+        self.round()
+        self.signin(self.B)
+        self.round()
+        self.signin(self.C)
+        self.round()
+        self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
+        self.assertEqual(self.conflicts(), [])
+
+    def test_cli_keeps_history_between_runs(self):
+        self.put(self.A, "local_1", mt=OLD, title="v1")
+        env = dict(os.environ, HOME=self.home)
+        run = lambda: subprocess.run(["/usr/bin/python3", SCRIPT], capture_output=True, text=True, env=env)
+        self.assertEqual(run().returncode, 0)
+        self.put(self.A, "local_1", mt=OLD - 10**9, title="v2")  # older clock, still a clean change
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.get(self.B, "local_1")["title"], "v2")
 
 
 class Switching(Base):

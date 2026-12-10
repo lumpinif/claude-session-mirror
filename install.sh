@@ -1,6 +1,8 @@
 #!/bin/sh
 # Install claude-session-mirror as a login item (launchd user agent) that runs the mirror every 5 seconds.
-# It never starts, quits or opens the Claude app. Run it again after moving this folder.
+# It never starts, quits or opens the Claude app. The job runs its own copy of the script from
+# ~/Library/Application Support/claude-session-mirror/, so this folder can live anywhere (also in
+# Documents or Desktop, which macOS protects from background jobs). Run it again after updating.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 LABEL="local.claude-session-mirror"
@@ -11,8 +13,12 @@ echo "Checking that the mirror can read your Claude data..."
 /usr/bin/python3 "$DIR/claude_session_mirror.py" --status || { echo "Not installed: the check above failed."; exit 1; }
 
 mkdir -p "$HOME/Library/LaunchAgents" "$DATA"
+chmod 700 "$DATA"
+cp "$DIR/claude_session_mirror.py" "$DATA/claude_session_mirror.py.new"
+chmod 600 "$DATA/claude_session_mirror.py.new"
+mv "$DATA/claude_session_mirror.py.new" "$DATA/claude_session_mirror.py"
 NEW="$PLIST.new"
-/usr/bin/python3 - "$NEW" "$LABEL" "$DIR/claude_session_mirror.py" "$DATA/errors.log" <<'PY'
+/usr/bin/python3 - "$NEW" "$LABEL" "$DATA/claude_session_mirror.py" "$DATA/errors.log" <<'PY'
 import plistlib, sys
 plist, label, script, err = sys.argv[1:]
 with open(plist, "wb") as f:
@@ -23,6 +29,7 @@ with open(plist, "wb") as f:
         "KeepAlive": True,
         "ThrottleInterval": 30,
         "ProcessType": "Background",
+        "Umask": 0o077,
         "StandardOutPath": "/dev/null",
         "StandardErrorPath": err,
     }, f)
