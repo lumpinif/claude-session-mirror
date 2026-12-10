@@ -581,6 +581,33 @@ class RoundSeven(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.get(self.B, "local_1")["title"], "oldest")
 
+    def test_restore_leaves_other_index_entries_alone(self):
+        self.raw(self.B, "archived-sessions.idx", json.dumps({"v": 1, "archived": []}))
+        self.put(self.A, "local_1", title="now")
+        self.put(self.B, "local_1", title="now")
+        self.put(self.B, "local_9", isArchived=True)  # index out of date for another session
+        r = self.run_cli("--restore", self._kept_file("wanted"), "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.B, "archived-sessions.idx")) as f:
+            self.assertEqual(json.load(f)["archived"], [])
+
+    def test_ledger_digest_with_trailing_newline_is_unreadable(self):
+        os.makedirs(self.m.DATA, exist_ok=True)
+        with open(self.m.STATE, "w") as f:
+            json.dump({"v": 1, "seen": {}, "latest": {"local_1.json": "a" * 64 + "\n"}}, f)
+        with self.assertRaises(self.m.LedgerError):
+            self.m.load_ledger(self.m.Ctx(to_file=False))
+
+    def test_unwritable_target_uses_no_kept_slot(self):
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="new")
+        self.put(self.B, "local_1", mt=OLD, title="old")
+        os.chmod(self.B, 0o500)
+        try:
+            self.round()
+        finally:
+            os.chmod(self.B, 0o700)
+        self.assertEqual(self.conflicts(), [])
+
     def test_broken_kept_file_restores_nothing(self):
         self.put(self.A, "local_1", title="only copy")
         bad = os.path.join(self.home, "bad.json.gz")

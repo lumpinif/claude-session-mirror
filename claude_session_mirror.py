@@ -260,8 +260,8 @@ def load_ledger(ctx):
         if (isinstance(led, dict) and led.get("v") == 1 and isinstance(led.get("seen"), dict)
                 and isinstance(led.get("latest"), dict)):
             led.pop("winners", None)  # from an earlier version of this tool
-            hexd = re.compile(r"^[0-9a-f]{64}$")
-            if all(isinstance(k, str) and isinstance(v, str) and hexd.match(v)
+            hexd = re.compile(r"[0-9a-f]{64}")
+            if all(isinstance(k, str) and isinstance(v, str) and hexd.fullmatch(v)
                    for t in (led["seen"], led["latest"]) for k, v in t.items()):
                 return led
         raise LedgerError("state.json has an unknown shape")
@@ -304,7 +304,7 @@ def keep_version(ctx, n, b, digest):
             try:
                 with gzip.open(os.path.join(folder, x)) as f:
                     if hashlib.sha256(f.read()).hexdigest() == digest:
-                        if x != have[-1] and os.path.join(folder, x) not in _protect:
+                        if x != have[-1] and os.path.realpath(os.path.join(folder, x)) not in _protect:
                             os.replace(os.path.join(folder, x), path)  # kept already: make it the newest
                             return path
                         return os.path.join(folder, x)
@@ -325,7 +325,7 @@ def keep_version(ctx, n, b, digest):
         if os.path.exists(tmp):
             os.unlink(tmp)
     names = sorted(set(have + [os.path.basename(path)]), key=lambda x: int(x.split("-")[0]))
-    for x in [x for x in names if os.path.join(folder, x) not in _protect][:-KEEP_PER_SESSION]:
+    for x in [x for x in names if os.path.realpath(os.path.join(folder, x)) not in _protect][:-KEEP_PER_SESSION]:
         try:
             os.unlink(os.path.join(folder, x))
         except OSError:
@@ -366,7 +366,7 @@ def write_atomic(dst, b, mt_ns, allowed, expect=None, newer_only=True):
             os.unlink(tmp)
 
 
-def sync_idx(d, ctx, allowed, quiet=True):
+def sync_idx(d, ctx, allowed, quiet=True, only=None):
     """Bring d/archived-sessions.idx in line with the session files in d. Returns True if it changed
     (in a dry run: would change).
 
@@ -394,6 +394,8 @@ def sync_idx(d, ctx, allowed, quiet=True):
     have = set(idx["archived"])
     want = set(have)
     for n in session_names(d):
+        if only is not None and n != only:
+            continue
         sid = n[:-5]
         r = read_session(os.path.join(d, n), quiet=quiet)
         if r[0] == "changing":
@@ -535,6 +537,10 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
                     continue
                 if not allowed(t):
                     continue
+                if not ctx.dry and not os.access(t, os.W_OK | os.X_OK):
+                    ctx.log(f"cannot write to {short(t)}; {n} waits", once_key=("wperm", t))
+                    ctx.problems += 1
+                    continue
                 if r is not None:
                     try:
                         keep_version(ctx, n, r[1], r[2])
@@ -571,7 +577,7 @@ def mirror_round(ctx, writable, readable, allowed=lambda d: True, quiet=True, le
     for t in writable:
         if os.path.isdir(t) and allowed(t):
             try:
-                if sync_idx(t, ctx, lambda: allowed(t), quiet=quiet):
+                if sync_idx(t, ctx, lambda: allowed(t), quiet=quiet, only=only):
                     changes += 1
             except ScanError as e:
                 ctx.log(f"skip index: {e}", once_key=("scan", t))
@@ -724,7 +730,8 @@ def main():
     ap.add_argument("--merge", action="store_true",
                     help="one-off, with the Claude app quit: bring every folder, the signed-in one included, "
                          "up to date")
-    ap.add_argument("--force", action="store_true", help="with --merge: run even if the Claude app seems to be running")
+    ap.add_argument("--force", action="store_true", help="with --merge or --restore: run even if the Claude app seems to be running "
+                         "(only when you are sure it is quit; the check looks for its process)")
     ap.add_argument("--restore", metavar="FILE",
                     help="with the Claude app quit: put a kept version (a .json.gz in replaced/) back in every folder")
     ap.add_argument("--dry-run", action="store_true", help="say what would be done, write nothing")
@@ -772,7 +779,7 @@ def restore(a):
             b = f.read(MAX_SIZE + 1)
     except (OSError, EOFError, zlib.error) as e:
         sys.exit(f"nothing done: {a.restore} is not a kept version this tool can read ({e})")
-    _protect.add(os.path.abspath(a.restore))
+    _protect.add(os.path.realpath(a.restore))
     ctx = Ctx(dry=a.dry_run)
     reopened = []
 
@@ -839,6 +846,8 @@ def one_off(a):
         with (contextlib.nullcontext() if a.dry_run else Locked()):
             led = load_ledger(ctx)
             found = scopes()
+            if not found:
+                sys.exit("nothing done: no account folders found (open the Code tab once in each account)")
             if act is not None and act not in found and not a.dry_run and app_still_quit(act):
                 if os.path.islink(SESS) or os.path.islink(os.path.dirname(act)) or os.path.lexists(act):
                     sys.exit(f"nothing done: {short(act)} exists but is not a plain folder")
