@@ -359,6 +359,22 @@ class RoundFour(Base):
         self.assertEqual(r.returncode, 1)
 
 
+class GeminiTwo(Base):
+    def test_going_back_to_an_older_version_keeps_the_latest(self):
+        for d in (self.A, self.B, self.C):
+            self.put(d, "local_1", mt=OLD, title="V1")
+        self.round()
+        self.put(self.A, "local_1", mt=OLD + 10**9, title="V2")
+        self.signin(self.B)
+        self.round()  # V2 reaches C; B is signed in
+        self.signin(self.C)
+        self.round()  # V2 reaches B
+        self.put(self.B, "local_1", mt=OLD, title="V1")  # an old copy written back
+        self.signin(self.A)
+        self.round()
+        self.assertIn("V2", self.conflicts())
+
+
 class Switching(Base):
     def test_last_edit_before_switch_reaches_the_new_account_later(self):
         # A saves, then the user switches to B before the edit settles.

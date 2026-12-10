@@ -45,7 +45,7 @@ The script copies those files between the account folders:
 
 It writes only `local_*.json` and `archived-sessions.idx`. Other files in those folders (scheduled tasks, plugin state, backlog) are not touched.
 
-**When the app shows the copies.** On our Mac, the app read these files when it started, and a copied session appeared after quitting and reopening the app. We have not tested every app version or every way of switching accounts. If a session is missing after a switch, quit the app (⌘Q) and open it again.
+**When the app shows the copies.** On our Mac, the app read these files when it started, and a copied session appeared after quitting and reopening the app. We have not tested every app version or every way of switching accounts. If a session or a recent change is missing after a switch: changes made in the last seconds before the switch reach the other account only after the background job has copied them (about 20 seconds) and the app has read the folder again, so switch once more, or quit the app (⌘Q) and open it again.
 
 ## Install
 

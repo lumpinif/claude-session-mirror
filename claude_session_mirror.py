@@ -404,6 +404,14 @@ def decide(ctx, n, ok, led):
         return src, False
     if not fresh:
         return max(holders, key=lambda d: ok[d][4]), True
+    older = [d for d in fresh if ok[d][2] in led.get("winners", {}).get(n, [])]
+    if older and holders:
+        # a copy went back to a version mirrored earlier (an old copy written back, a restored backup):
+        # keep the current version before it can be replaced
+        h = max(holders, key=lambda d: ok[d][4])
+        p = save_conflict(ctx, n, h, ok[h][1], ok[h][2])
+        ctx.log(f"note {n}: {short(older[0])} went back to an earlier version; "
+                f"the current one is saved in {os.path.relpath(p, DATA)}")
     contenders = {}  # digest -> folder with the newest copy of it
     for d in fresh:
         if ok[d][2] not in contenders or ok[d][4] > ok[contenders[ok[d][2]]][4]:
@@ -578,8 +586,12 @@ def loop(interval):
             if act != last:
                 ctx.log(f"signed-in account: {short(act) if act else 'unknown'}")
                 last, since = act, time.monotonic()
-            if act and time.monotonic() - since >= SETTLE:
-                all_ = scopes()
+            all_ = scopes() if act else []
+            if act and act not in all_:
+                # no such folder (yet): a new account, or config.json caught halfway through a switch.
+                # Writing now could hit the folder the app is opening, so wait.
+                ctx.log(f"signed-in account {short(act)} has no sidebar folder; waiting", once_key=("nofolder", act))
+            elif act and time.monotonic() - since >= SETTLE:
                 writable = [d for d in all_ if d != act]
                 with Locked():
                     if cleaned_on != datetime.date.today():
