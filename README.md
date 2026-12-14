@@ -26,7 +26,7 @@ Quit the Claude app, then:
 
 ```sh
 # 1. Back up your sidebar
-cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-code-sessions-backup-$(date +%Y%m%d-%H%M%S)
+cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-sessions-backup
 
 # 2. Get it
 git clone https://github.com/lumpinif/claude-session-mirror.git ~/claude-session-mirror
@@ -52,9 +52,9 @@ Open the app. That's it.
 
 Log: `~/Library/Application Support/claude-session-mirror/mirror.log`
 
-**New account?** Sign in, open the Code tab once, quit the app, run `--merge`.
-**Updated the clone?** Run `./install.sh` again.
-**Uninstall:** `./uninstall.sh`. Your session files stay as they are.
+- **New account?** Sign in, open the Code tab once, quit the app, run `--merge`.
+- **Updated the clone?** Run `./install.sh` again.
+- **Uninstall:** `./uninstall.sh`. Your session files stay as they are.
 
 ## What it won't touch
 
