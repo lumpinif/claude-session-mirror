@@ -2,7 +2,7 @@
 
 # claude-session-mirror
 
-**One Code sidebar for every Claude account on your Mac.**
+**Switch Claude accounts. Keep your sessions.**
 
 When one account runs out, sign in to the next and pick up right where you left off.
 
@@ -71,7 +71,8 @@ A single Python script on Apple's built-in Python. Nothing to install.
 Quit the Claude app, then run:
 
 ```sh
-cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-sessions-backup   # backup
+# back up first
+cp -Rp ~/Library/Application\ Support/Claude/claude-code-sessions ~/claude-sessions-backup
 
 git clone https://github.com/lumpinif/claude-session-mirror.git ~/claude-session-mirror
 cd ~/claude-session-mirror
@@ -96,7 +97,7 @@ a mirror round now would do:
   nothing
 ```
 
-| Command | |
+| Command | What it does |
 |---|---|
 | `--status` | Accounts, which one is signed in, and what a sync would change now |
 | `--merge` | Bring every account up to date at once (app quit) |
